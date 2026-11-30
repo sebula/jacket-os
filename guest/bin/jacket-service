@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# jacket-service: services on the GPU that Jacket's app installs and turns on and off. Each runs on the card under the
+# same rules as jacket-run (its own slice with both NUMA nodes, libjacketreg.so), as the Mac user's twin, with its
+# data in the Mac user's own folders; Jacket's app forwards its port to the Mac's localhost.
+#
+#   jacket-service list                  the services, as JSON: installed, on, version, port
+#   jacket-service install <name>        download and install it (as root), then turn it on
+#   jacket-service on|off <name>         start it now and at every start of the machine / stop it
+#   jacket-service remove <name>         turn it off and remove it (its data in the Mac's folders stays)
+#
+# Services: ollama (models in the Mac's ~/.ollama/models, so the Mac's own Ollama sees them too).
+# While downloading it prints "progress <bytes done> <bytes in all>" lines, for Jacket's progress bars.
+import json, os, pwd, re, shutil, subprocess, sys, urllib.request
+
+SERVICES = {
+    "ollama": {
+        "port": 11434,
+        "url": "https://ollama.com/download/ollama-linux-arm64.tar.zst",
+        "binary": "/usr/local/bin/ollama",
+        "files": ["/usr/local/bin/ollama", "/usr/local/lib/ollama"],
+    },
+}
+UNIT = "/etc/systemd/system/jacket-{}.service"
+
+
+def say(*a):
+    print("jacket-service:", *a, flush=True)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def systemctl(*a):
+    return subprocess.run(["systemctl", *a], capture_output=True, text=True)
+
+
+def mac_user():
+    """The Mac user's twin: whoever ran sudo, else the user of uid 501 and up."""
+    name = os.environ.get("SUDO_USER")
+    if name and name != "root":
+        return pwd.getpwnam(name)
+    for p in pwd.getpwall():
+        if p.pw_uid >= 500 and p.pw_dir.startswith("/home/"):
+            return p
+    die("no Mac user in this machine (jacket-seed makes it)")
+
+
+def driver_cuda_major():
+    try:
+        out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=30).stdout
+        m = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.", out)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def version(name):
+    s = SERVICES[name]
+    if not os.path.exists(s["binary"]):
+        return None
+    try:
+        out = subprocess.run([s["binary"], "--version"], capture_output=True, text=True, timeout=20).stdout
+        out += subprocess.run([s["binary"], "--version"], capture_output=True, text=True, timeout=20).stderr
+        m = re.search(r"version (?:is )?([0-9][\w.\-]*)", out)
+        return m.group(1) if m else "installed"
+    except Exception:
+        return "installed"
+
+
+def cmd_list():
+    out = []
+    for name, s in SERVICES.items():
+        installed = os.path.exists(s["binary"]) and os.path.exists(UNIT.format(name))
+        on = installed and systemctl("is-active", f"jacket-{name}").stdout.strip() == "active"
+        out.append({"name": name, "installed": installed, "on": on, "version": version(name) if installed else None,
+                    "port": s["port"]})
+    print(json.dumps(out))
+
+
+def download_and_unpack(url, dest):
+    """Streams a .tar.zst into dest (no copy on disk), printing progress."""
+    with urllib.request.urlopen(url, timeout=120) as r:
+        total = int(r.headers.get("Content-Length", 0))
+        say(f"downloading {url.rsplit('/', 1)[-1]} ({total >> 20} MB)")
+        zstd = subprocess.Popen(["zstd", "-dq"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        tar = subprocess.Popen(["tar", "-xf", "-", "-C", dest], stdin=zstd.stdout)
+        zstd.stdout.close()
+        done, shown = 0, -1
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            zstd.stdin.write(b)
+            done += len(b)
+            pct = done * 100 // total if total else 0
+            if total and pct != shown:
+                shown = pct
+                print(f"progress {done} {total}", flush=True)
+        zstd.stdin.close()
+        if zstd.wait() or tar.wait():
+            die("unpacking failed")
+
+
+def write_unit(name, user):
+    port = SERVICES[name]["port"]
+    if name == "ollama":
+        exec_env = (f"Environment=OLLAMA_HOST=0.0.0.0:{port}\n"
+                    f"Environment=OLLAMA_MODELS=/Users/{user.pw_name}/.ollama/models\n")
+        start = "/usr/local/bin/ollama serve"
+    with open(UNIT.format(name), "w") as f:
+        f.write(f"""[Unit]
+Description={name} on the GPU (Jacket)
+After=jacket-gpu.service jacket-seed.service network-online.target
+Wants=jacket-gpu.service
+
+[Service]
+User={user.pw_name}
+Slice=jacket.slice
+AllowedMemoryNodes=0-1
+Environment=HOME={user.pw_dir}
+Environment=LD_PRELOAD=/usr/local/lib/libjacketreg.so JACKET_WINDOW_NODE=1
+{exec_env}ExecStart={start}
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+""")
+    systemctl("daemon-reload")
+
+
+def cmd_install(name):
+    s = SERVICES[name]
+    user = mac_user()
+    os.makedirs("/usr/local/lib", exist_ok=True)
+    if name == "ollama":
+        shutil.rmtree("/usr/local/lib/ollama", ignore_errors=True)
+        download_and_unpack(s["url"], "/usr/local")
+        # It carries CUDA libraries for 12 and 13; keep only the ones the driver runs (saves about 1.3 GB).
+        major = driver_cuda_major()
+        if major:
+            for d in os.listdir("/usr/local/lib/ollama"):
+                m = re.fullmatch(r"cuda_v(\d+)", d)
+                if m and int(m.group(1)) != major and os.path.isdir(f"/usr/local/lib/ollama/cuda_v{major}"):
+                    shutil.rmtree(f"/usr/local/lib/ollama/{d}", ignore_errors=True)
+        models = f"/Users/{user.pw_name}/.ollama/models"
+        if os.path.isdir(f"/Users/{user.pw_name}"):
+            subprocess.run(["sudo", "-u", user.pw_name, "mkdir", "-p", models])
+    write_unit(name, user)
+    cmd_on(name)
+    say(f"{name} {version(name)} installed and on, port {s['port']}")
+
+
+def cmd_on(name):
+    if systemctl("enable", "--now", f"jacket-{name}").returncode:
+        die(f"{name} did not start")
+
+
+def cmd_off(name):
+    systemctl("disable", "--now", f"jacket-{name}")
+
+
+def cmd_remove(name):
+    cmd_off(name)
+    for f in SERVICES[name]["files"] + [UNIT.format(name)]:
+        if os.path.isdir(f):
+            shutil.rmtree(f, ignore_errors=True)
+        elif os.path.lexists(f):
+            os.unlink(f)
+    systemctl("daemon-reload")
+    say(f"{name} removed")
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print("".join(l[2:] for l in open(__file__) if l.startswith("# ")))
+        return
+    if a[0] == "list":
+        return cmd_list()
+    if len(a) != 2 or a[1] not in SERVICES:
+        die("usage: jacket-service install|on|off|remove <" + "|".join(SERVICES) + ">", 2)
+    if os.geteuid() != 0:
+        die("run as root (sudo)")
+    {"install": cmd_install, "on": cmd_on, "off": cmd_off, "remove": cmd_remove}.get(a[0], lambda n: die("unknown: " + a[0], 2))(a[1])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
