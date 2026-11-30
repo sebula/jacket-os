@@ -10,7 +10,8 @@
 #   jacket-cuda remove <x.y> [library]
 #   jacket-cuda default <x.y>         /usr/local/cuda points to it; programs run without a project's choice use it
 #
-# While downloading it prints "progress <bytes done> <bytes in all>" lines (for Jacket's progress bars).
+# While downloading it prints "progress <bytes done> <bytes in all>" lines (for Jacket's progress bars), and
+# "waiting" when it waits for another install to finish.
 #
 # A project picks its toolkit in .jacket (cuda = "x.y"); jacket-run sets CUDA_HOME, PATH and LD_LIBRARY_PATH for it.
 # What each toolkit holds is recorded in /usr/local/cuda-<x.y>/jacket.json (jacket-inventory reads it).
@@ -341,7 +342,11 @@ def main(a):
     if not ok_xy:
         die("usage: jacket-cuda install|add|remove|default <x.y> ...", 2)
     lock = open("/run/jacket-cuda.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting", flush=True)                 # another install runs: one at a time
+        fcntl.flock(lock, fcntl.LOCK_EX)
     if a[0] == "install":
         cmd_install(a[1])
     elif a[0] == "add" and len(a) == 3:
