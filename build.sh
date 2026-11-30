@@ -6,7 +6,7 @@
 # Runs as root on arm64 Debian or Ubuntu with mmdebstrap, qemu-utils, e2fsprogs, curl and patch.
 # Writes to <out-dir>:
 #   jacket-os.qcow2   the disk (ext4, no partition table; root=/dev/vda)
-#   vmlinuz, initrd.img
+#   vmlinuz (gzipped), initrd.img
 #   machine.conf      which files Jacket's app boots
 #   manifest.txt      every package and version in the image, and the kernel and NVIDIA module versions
 #   nvidia/           NVIDIA's module source as fetched, and Jacket's patch (the modules' source; MIT/GPL-2.0)
@@ -110,7 +110,7 @@ rm -rf "$R"/var/lib/apt/lists/* "$R"/var/log/*.log "$R"/var/cache/debconf/*-old
 unmount_all
 
 say "disk"
-cp "$R/boot/vmlinuz-$KVER" "$OUT/vmlinuz"
+gzip -9 -n -c "$R/boot/vmlinuz-$KVER" > "$OUT/vmlinuz"   # QEMU boots a gzipped arm64 kernel: 31 MB -> 12 MB
 cp "$R/boot/initrd.img-$KVER" "$OUT/initrd.img"
 rm -f "$W/disk.raw"
 truncate -s "$SIZE" "$W/disk.raw"
