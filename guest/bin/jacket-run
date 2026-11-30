@@ -6,7 +6,9 @@
 # with NVIDIA's driver, and the drivers' own allocations for it, go to the window node.
 # Environment: JACKET_REG (path of libjacketreg.so, default /usr/local/lib/libjacketreg.so),
 # JACKET_WINDOW_NODE (default 1), JACKET_UNIT (a name for the scope, e.g. to stop it with systemctl),
-# JACKET_CUDA (x.y: the project's CUDA toolkit, /usr/local/cuda-x.y; default /usr/local/cuda when there is one).
+# JACKET_CUDA (x.y: the project's CUDA toolkit, /usr/local/cuda-x.y; default /usr/local/cuda when there is one),
+# JACKET_MAC_HOME (the Mac user's home, shared at the same path): model and dataset caches go there, at the places
+# the Mac's own tools use, so they are on the Mac's disk, visible, and shared with the Mac (unless already set).
 set -e
 REG=${JACKET_REG:-/usr/local/lib/libjacketreg.so}
 NODE=${JACKET_WINDOW_NODE:-1}
@@ -17,9 +19,14 @@ if [ -d "$CUDA_DIR" ]; then
 elif [ -n "${JACKET_CUDA:-}" ]; then
   echo "jacket: this project uses CUDA $JACKET_CUDA, which is not installed (Jacket > Software)" >&2; exit 127
 fi
+# Model and dataset caches on the Mac (Hugging Face, PyTorch); Linux programs and packages stay in the GPU machine.
+if [ -n "${JACKET_MAC_HOME:-}" ] && [ -d "$JACKET_MAC_HOME" ]; then
+  : "${HF_HOME:=$JACKET_MAC_HOME/.cache/huggingface}" "${TORCH_HOME:=$JACKET_MAC_HOME/.cache/torch}"
+fi
 exec sudo systemd-run --quiet --scope --slice=jacket.slice -p AllowedMemoryNodes=0-$NODE \
   ${JACKET_UNIT:+--unit=$JACKET_UNIT} \
   --uid="$(id -u)" --gid="$(id -g)" -- \
   env HOME="$HOME" PATH="$PATH" LD_PRELOAD="$REG" JACKET_WINDOW_NODE="$NODE" \
   ${CUDA_HOME:+CUDA_HOME=$CUDA_HOME LD_LIBRARY_PATH=$LD_LIBRARY_PATH} \
+  ${HF_HOME:+HF_HOME=$HF_HOME} ${TORCH_HOME:+TORCH_HOME=$TORCH_HOME} \
   ${JACKET_REG_LOG:+JACKET_REG_LOG=$JACKET_REG_LOG} "$@"
