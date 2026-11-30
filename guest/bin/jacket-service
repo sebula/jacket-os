@@ -11,8 +11,11 @@
 #
 # Services: ollama, the engine for the user's own Ollama for Mac: same version, the same models (the Mac's
 # ~/.ollama/models), on localhost:11434 while Jacket's "Run Ollama on the eGPU" is on.
+# llama.cpp: commands, not a service (no unit, no port of its own): jacket-os's NVIDIA build of the newest llama.cpp
+# release (its releases named llama.cpp-<tag>), in /usr/local/llama.cpp; Jacket's app links the Mac's llama-*
+# commands to it while "Run llama.cpp on the eGPU" is on. `install` again updates it when there is a newer one.
 # While downloading it prints "progress <bytes done> <bytes in all>" lines, for Jacket's progress bars.
-import json, os, pwd, re, shutil, subprocess, sys, urllib.request
+import hashlib, json, os, pwd, re, shutil, subprocess, sys, urllib.request
 
 SERVICES = {
     "ollama": {
@@ -21,6 +24,13 @@ SERVICES = {
         "release_url": "https://github.com/ollama/ollama/releases/download/v{v}/ollama-linux-arm64.tar.zst",
         "binary": "/usr/local/bin/ollama",
         "files": ["/usr/local/bin/ollama", "/usr/local/lib/ollama"],
+    },
+    "llama.cpp": {
+        "commands": True,
+        "dir": "/usr/local/llama.cpp",
+        "releases": "https://api.github.com/repos/sebula/jacket-os/releases?per_page=50",
+        "prefix": "llama.cpp-",
+        "asset": "llama.cpp-linux-arm64-cuda13.tar.zst",
     },
 }
 UNIT = "/etc/systemd/system/jacket-{}.service"
@@ -72,9 +82,24 @@ def version(name):
         return "installed"
 
 
+def commands_state(name):
+    s = SERVICES[name]
+    bin_ = s["dir"] + "/bin"
+    installed = os.path.isdir(bin_)
+    ver = None
+    if installed and os.path.exists(s["dir"] + "/VERSION"):
+        ver = open(s["dir"] + "/VERSION").read().strip().lstrip("v")
+    cmds = sorted(f for f in os.listdir(bin_) if f.startswith("llama") and os.access(f"{bin_}/{f}", os.X_OK)
+                  and not f.endswith(".so")) if installed else []
+    return {"name": name, "installed": installed, "on": installed, "version": ver, "port": None, "commands": cmds}
+
+
 def cmd_list():
     out = []
     for name, s in SERVICES.items():
+        if s.get("commands"):
+            out.append(commands_state(name))
+            continue
         installed = os.path.exists(s["binary"]) and os.path.exists(UNIT.format(name))
         on = installed and systemctl("is-active", f"jacket-{name}").stdout.strip() == "active"
         out.append({"name": name, "installed": installed, "on": on, "version": version(name) if installed else None,
@@ -133,8 +158,62 @@ WantedBy=multi-user.target
     systemctl("daemon-reload")
 
 
+def install_commands(name):
+    """The newest jacket-os build (a release named <prefix><tag>), checked against its sha256; nothing when it is
+    already the one installed."""
+    s = SERVICES[name]
+    with urllib.request.urlopen(s["releases"], timeout=60) as r:
+        rels = [x for x in json.load(r) if x["tag_name"].startswith(s["prefix"]) and not x.get("draft")]
+    if not rels:
+        die(f"no {name} build published yet")
+    rel = max(rels, key=lambda x: x["created_at"])
+    tag = rel["tag_name"][len(s["prefix"]):]
+    have = commands_state(name)["version"]
+    if have == tag.lstrip("v"):
+        say(f"{name} {have} is the newest")
+        return
+    urls = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+    if s["asset"] not in urls or s["asset"] + ".sha256" not in urls:
+        die(f"{rel['tag_name']} has no {s['asset']}")
+    with urllib.request.urlopen(urls[s["asset"] + ".sha256"], timeout=60) as r:
+        want = r.read().decode().split()[0]
+    tmp = f"/var/tmp/{s['asset']}"
+    with urllib.request.urlopen(urls[s["asset"]], timeout=120) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length", 0))
+        say(f"downloading {name} {tag} ({total >> 20} MB)")
+        h, done, shown = hashlib.sha256(), 0, -1
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b); h.update(b); done += len(b)
+            pct = done * 100 // total if total else 0
+            if total and pct != shown:
+                shown = pct
+                print(f"progress {done} {total}", flush=True)
+    if h.hexdigest() != want:
+        os.unlink(tmp)
+        die(f"{s['asset']}: checksum does not match")
+    new = s["dir"] + ".new"
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
+    # The archive holds llama.cpp/...; unpack it beside the old one, then swap (a running command keeps its files).
+    if subprocess.run(["tar", "--zstd", "-xf", tmp, "-C", new, "--strip-components=1"]).returncode:
+        die("unpacking failed")
+    os.unlink(tmp)
+    old = s["dir"] + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(s["dir"]):
+        os.rename(s["dir"], old)
+    os.rename(new, s["dir"])
+    shutil.rmtree(old, ignore_errors=True)
+    say(f"{name} {tag.lstrip('v')} installed")
+
+
 def cmd_install(name, ver=None):
     s = SERVICES[name]
+    if s.get("commands"):
+        return install_commands(name)
     url = s["release_url"].format(v=ver) if ver and re.fullmatch(r"[0-9][0-9A-Za-z.\-]*", ver) else s["url"]
     user = mac_user()
     os.makedirs("/usr/local/lib", exist_ok=True)
@@ -167,6 +246,8 @@ def port_holder(port):
 
 
 def cmd_on(name):
+    if SERVICES[name].get("commands"):
+        return                                           # commands: nothing runs until the user runs one
     port = SERVICES[name]["port"]
     holder = port_holder(port)
     if holder:
@@ -184,12 +265,14 @@ def cmd_on(name):
 
 
 def cmd_off(name):
+    if SERVICES[name].get("commands"):
+        return
     systemctl("disable", "--now", f"jacket-{name}")
 
 
 def cmd_remove(name):
     cmd_off(name)
-    for f in SERVICES[name]["files"] + [UNIT.format(name)]:
+    for f in SERVICES[name].get("files", [SERVICES[name].get("dir")]) + [UNIT.format(name)]:
         if os.path.isdir(f):
             shutil.rmtree(f, ignore_errors=True)
         elif os.path.lexists(f):
