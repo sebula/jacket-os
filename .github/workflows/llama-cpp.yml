@@ -42,7 +42,7 @@ jobs:
       - name: CUDA
         if: steps.which.outputs.skip != '1'
         run: |
-          sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libssl-dev zstd   # HTTPS for -hf
+          sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libssl-dev zstd gcc-14 g++-14   # HTTPS for -hf; GCC 14 for the newest ARM level (SME), which GCC 13 lacks
           sudo python3 guest/bin/jacket-cuda install 13.0 | grep -v '^progress'
           sudo python3 guest/bin/jacket-cuda add 13.0 cublas | grep -v '^progress'
           /usr/local/cuda-13.0/bin/nvcc --version | tail -2
@@ -54,7 +54,7 @@ jobs:
       - name: Build
         if: steps.which.outputs.skip != '1'
         run: |
-          export PATH=/usr/local/cuda-13.0/bin:$PATH CUDACXX=/usr/local/cuda-13.0/bin/nvcc
+          export PATH=/usr/local/cuda-13.0/bin:$PATH CUDACXX=/usr/local/cuda-13.0/bin/nvcc CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14
           cmake -S src -B build -DCMAKE_BUILD_TYPE=Release \
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES='75-real;80-real;86-real;89-real;120-real;120-virtual' \
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF \
