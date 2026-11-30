@@ -1,0 +1,83 @@
+# llama.cpp for the GPU machine: NVIDIA (CUDA) builds of llama.cpp's releases for arm64 Linux, which llama.cpp itself
+# does not publish. Once a day it looks for a new llama.cpp release; when there is one it builds it and publishes it
+# here as a release named llama.cpp-<tag>, which Jacket's app downloads when the user turns llama.cpp on.
+#
+# The build links against CUDA 13.0 (installed here by jacket-cuda, as in the GPU machine); NVIDIA's libraries are
+# not in the download: at run time it uses the CUDA toolkit (13.x, with cuBLAS) the user installed in Jacket.
+# Card types: RTX 20 (Turing) to RTX 50 (Blackwell), plus PTX for newer ones. The CPU part is built for every arm64
+# level and picks the right one at run time (the build machine's CPU is not the user's Mac).
+name: llama.cpp
+on:
+  push:                                     # a change to this build runs it (publishing only a new release)
+    branches: [main]
+    paths: ['.github/workflows/llama-cpp.yml']
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'llama.cpp release tag (empty: the latest)'
+        required: false
+
+permissions:
+  contents: write   # releases
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which release
+        id: which
+        run: |
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag=$(gh api repos/ggml-org/llama.cpp/releases/latest --jq .tag_name)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "llama.cpp-$tag" >/dev/null 2>&1; then
+            echo "llama.cpp-$tag is already published"; echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: CUDA
+        if: steps.which.outputs.skip != '1'
+        run: |
+          sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q libssl-dev zstd   # HTTPS for -hf
+          sudo python3 guest/bin/jacket-cuda install 13.0 | grep -v '^progress'
+          sudo python3 guest/bin/jacket-cuda add 13.0 cublas | grep -v '^progress'
+          /usr/local/cuda-13.0/bin/nvcc --version | tail -2
+      - name: Source
+        if: steps.which.outputs.skip != '1'
+        run: |
+          curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${{ steps.which.outputs.tag }}.tar.gz" | tar xz
+          mv llama.cpp-* src
+      - name: Build
+        if: steps.which.outputs.skip != '1'
+        run: |
+          export PATH=/usr/local/cuda-13.0/bin:$PATH CUDACXX=/usr/local/cuda-13.0/bin/nvcc
+          cmake -S src -B build -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES='75-real;80-real;86-real;89-real;120-real;120-virtual' \
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX=/usr/local/llama.cpp -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib;$ORIGIN'
+          time cmake --build build -j"$(nproc)"
+          DESTDIR="$PWD/out" cmake --install build
+      - name: Package
+        if: steps.which.outputs.skip != '1'
+        run: |
+          root=out/usr/local/llama.cpp
+          # The CPU and CUDA backends are loaded at run time from beside the programs.
+          find build/bin -maxdepth 1 -name 'libggml-*.so' -exec cp -n {} "$root/bin/" \;
+          cp src/LICENSE "$root/LICENSE"
+          echo "${{ steps.which.outputs.tag }}" > "$root/VERSION"
+          ls -la "$root/bin" | head -60
+          tar -C out/usr/local -cf - llama.cpp | zstd -19 -T0 > llama.cpp-linux-arm64-cuda13.tar.zst
+          sha256sum llama.cpp-linux-arm64-cuda13.tar.zst > llama.cpp-linux-arm64-cuda13.tar.zst.sha256
+          ls -la llama.cpp-linux-arm64-cuda13.tar.zst
+      - name: Release
+        if: steps.which.outputs.skip != '1'
+        run: |
+          tag="${{ steps.which.outputs.tag }}"
+          gh release create "llama.cpp-$tag" --latest=false --title "llama.cpp $tag (arm64 Linux, CUDA 13)" \
+            --notes "llama.cpp $tag (MIT, ggml-org/llama.cpp) built for NVIDIA cards on arm64 Linux: RTX 20 to RTX 50 series. Needs CUDA 13.x with cuBLAS installed (Jacket > Software). NVIDIA's libraries are not included." \
+            llama.cpp-linux-arm64-cuda13.tar.zst llama.cpp-linux-arm64-cuda13.tar.zst.sha256

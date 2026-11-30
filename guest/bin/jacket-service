@@ -156,9 +156,31 @@ def cmd_install(name, ver=None):
     say(f"{name} {version(name)} installed and on, port {s['port']}")
 
 
+def port_holder(port):
+    """The program listening on a port in this machine, other than the service itself, or None."""
+    out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True, text=True).stdout
+    m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
+    if not m:
+        return None
+    unit = subprocess.run(["ps", "-o", "unit=", "-p", m.group(2)], capture_output=True, text=True).stdout.strip()
+    return None if unit.startswith("jacket-") else f"{m.group(1)} (pid {m.group(2)})"
+
+
 def cmd_on(name):
+    port = SERVICES[name]["port"]
+    holder = port_holder(port)
+    if holder:
+        die(f"port {port} in the GPU machine is in use by {holder}")
     if systemctl("enable", "--now", f"jacket-{name}").returncode:
         die(f"{name} did not start")
+    for _ in range(20):                                  # started, and still up
+        subprocess.run(["sleep", "0.5"])
+        if systemctl("is-active", f"jacket-{name}").stdout.strip() == "active" and port_holder(port) is None \
+                and subprocess.run(["ss", "-ltnH", f"sport = :{port}"], capture_output=True, text=True).stdout:
+            return
+    last = subprocess.run(["journalctl", "-u", f"jacket-{name}", "-n", "1", "-o", "cat", "--no-pager"],
+                          capture_output=True, text=True).stdout.strip()
+    die(f"{name} did not start: {last[-160:]}")
 
 
 def cmd_off(name):
