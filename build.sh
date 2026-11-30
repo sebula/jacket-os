@@ -1,0 +1,129 @@
+#!/bin/sh
+# build.sh <out-dir>: builds Jacket's GPU machine: Debian minimal (arm64), Debian's cloud kernel, NVIDIA's open
+# kernel modules with Jacket's patch built for that kernel, and Jacket's guest tools. NVIDIA's driver software
+# (libcuda, nvidia-smi, GSP firmware) is not in the image: the user installs it from Jacket's app.
+#
+# Runs as root on arm64 Debian or Ubuntu with mmdebstrap, qemu-utils, e2fsprogs, curl and patch.
+# Writes to <out-dir>:
+#   jacket-os.qcow2   the disk (ext4, no partition table; root=/dev/vda)
+#   vmlinuz, initrd.img
+#   machine.conf      which files Jacket's app boots
+#   manifest.txt      every package and version in the image, and the kernel and NVIDIA module versions
+#   nvidia/           NVIDIA's module source as fetched, and Jacket's patch (the modules' source; MIT/GPL-2.0)
+# sources.sh <out-dir> then fetches the source of every Debian package in the image.
+#
+# SUITE (default trixie), MIRROR (default deb.debian.org; a snapshot.debian.org URL pins the packages),
+# SIZE (the disk's size, default 32G; it is sparse).
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
+SUITE=${SUITE:-trixie}
+MIRROR=${MIRROR:-http://deb.debian.org/debian}
+SIZE=${SIZE:-32G}
+NV=$(cat "$HERE/nvidia/VERSION")
+[ "$(id -u)" = 0 ] || { echo "build.sh: run as root"; exit 1; }
+[ "$(uname -m)" = aarch64 ] || { echo "build.sh: needs an arm64 machine"; exit 1; }
+W=$OUT/work
+say() { echo "== $*"; }
+# inroot <dir> <command...>: a command in a built tree, with /proc and the few device nodes it needs. No bind
+# mounts of the host's /dev, so removing the work folder can never reach the host's devices.
+inroot() {
+  d=$1; shift
+  for n in null:1:3 zero:1:5 random:1:8 urandom:1:9; do
+    f=$d/dev/${n%%:*}; [ -e "$f" ] || mknod -m 666 "$f" c "$(echo "$n" | cut -d: -f2)" "${n##*:}"
+  done
+  mountpoint -q "$d/proc" || mount -t proc proc "$d/proc"
+  chroot "$d" "$@"
+}
+unmount_all() { for m in "$W"/*/proc; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done; return 0; }
+trap unmount_all EXIT
+unmount_all; rm -rf "$W" && mkdir -p "$W"
+
+# Docs, man pages and translations stay out; each package's copyright file stays (licences).
+NODOC="--dpkgopt=path-exclude=/usr/share/doc/* --dpkgopt=path-include=/usr/share/doc/*/copyright
+ --dpkgopt=path-exclude=/usr/share/man/* --dpkgopt=path-exclude=/usr/share/info/*
+ --dpkgopt=path-exclude=/usr/share/locale/* --dpkgopt=path-include=/usr/share/locale/locale.alias"
+
+say "root file system ($SUITE)"
+PKGS=$(grep -v '^#' "$HERE/image/packages" | grep . | paste -sd, -)
+set -f   # NODOC's patterns are for dpkg, not the shell
+# shellcheck disable=SC2086
+mmdebstrap --mode=root --variant=minbase --include="$PKGS" $NODOC \
+  --components=main "$SUITE" "$W/root" "$MIRROR"
+set +f
+R=$W/root
+KVER=$(ls "$R/lib/modules")
+say "kernel $KVER"
+
+say "build tools for kernel $KVER"
+mmdebstrap --mode=root --variant=buildd --include="linux-headers-$KVER,ca-certificates" \
+  --components=main "$SUITE" "$W/build" "$MIRROR"
+
+say "NVIDIA open kernel modules $NV with Jacket's patch"
+mkdir -p "$OUT/nvidia"
+TAR=$OUT/nvidia/open-gpu-kernel-modules-$NV.tar.gz
+[ -s "$TAR" ] || curl -sfL -o "$TAR" "https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/$NV.tar.gz"
+cp "$HERE/nvidia/window-node.patch" "$OUT/nvidia/"
+mkdir -p "$W/build/src"
+tar -xzf "$TAR" -C "$W/build/src"
+NVSRC=/src/open-gpu-kernel-modules-$NV
+(cd "$W/build$NVSRC" && patch -p1 -s < "$HERE/nvidia/window-node.patch")
+cp "$HERE/guest/lib/jacket_reg.c" "$W/build/src/"
+inroot "$W/build" sh -c "cd $NVSRC && make -s -j$(nproc) modules KERNEL_UNAME=$KVER >/src/make.log 2>&1 \
+  || { tail -40 /src/make.log; exit 1; }
+  gcc -O2 -shared -fPIC -I$NVSRC/src/common/sdk/nvidia/inc -I$NVSRC/src/nvidia/arch/nvalloc/unix/include \
+    -I$NVSRC/kernel-open/common/inc \
+    -o /src/libjacketreg.so /src/jacket_reg.c -ldl"
+D=$R/lib/modules/$KVER/updates/nvidia
+mkdir -p "$D"
+for m in "$W/build$NVSRC"/kernel-open/*.ko; do
+  strip --strip-debug -o "$D/$(basename "$m")" "$m"
+done
+inroot "$R" depmod "$KVER"
+
+say "Jacket's guest tools"
+G=$HERE/guest
+install -m 755 "$G/boot/jacket-guest-boot.sh" "$R/usr/local/sbin/jacket-guest-boot.sh"
+install -m 644 "$G/boot/jacket-gpu.service" "$R/etc/systemd/system/jacket-gpu.service"
+install -d "$R/usr/local/lib/jacket"
+for v in "$G"/boot/vendors/*.sh; do install -m 755 "$v" "$R/usr/local/lib/jacket/vendor-$(basename "$v")"; done
+for b in "$G"/bin/*; do install -m 755 "$b" "$R/usr/local/bin/$(basename "$b")"; done
+install -m 755 "$G/user.sh" "$R/usr/local/sbin/jacket-user"
+install -m 644 "$W/build/src/libjacketreg.so" "$R/usr/local/lib/libjacketreg.so"
+install -d "$R/opt/jacket/bin" "$R/opt/jacket/envs" "$R/mnt/data"
+cp -R "$HERE/image/files/." "$R/"
+
+say "configuration"
+inroot "$R" systemctl enable -q systemd-networkd systemd-resolved jacket-seed jacket-gpu
+inroot "$R" systemctl mask -q systemd-networkd-wait-online
+ln -sf /run/systemd/resolve/stub-resolv.conf "$R/etc/resolv.conf"
+rm -f "$R"/etc/ssh/ssh_host_*                    # made at first boot (jacket-seed)
+: > "$R/etc/machine-id"                           # made at first boot
+inroot "$R" update-initramfs -u -k "$KVER" >/dev/null
+inroot "$R" apt-get clean
+rm -rf "$R"/var/lib/apt/lists/* "$R"/var/log/*.log "$R"/var/cache/debconf/*-old
+
+{
+  echo "suite $SUITE"; echo "mirror $MIRROR"; echo "kernel $KVER"; echo "nvidia-open-modules $NV (+ window-node.patch)"
+  echo; inroot "$R" dpkg-query -W -f '${binary:Package} ${Version} source=${source:Package} ${source:Version}\n'
+} > "$OUT/manifest.txt"
+unmount_all
+
+say "disk"
+cp "$R/boot/vmlinuz-$KVER" "$OUT/vmlinuz"
+cp "$R/boot/initrd.img-$KVER" "$OUT/initrd.img"
+rm -f "$W/disk.raw"
+truncate -s "$SIZE" "$W/disk.raw"
+mke2fs -q -t ext4 -L jacketroot -E lazy_itable_init=1,lazy_journal_init=1 -d "$R" "$W/disk.raw"
+qemu-img convert -c -O qcow2 "$W/disk.raw" "$OUT/jacket-os.qcow2"
+cat > "$OUT/machine.conf" <<EOF
+# Jacket GPU machine ($SUITE, kernel $KVER, NVIDIA modules $NV). Read by Jacket's app.
+DISK=jacket-os.qcow2
+KERNEL=vmlinuz
+INITRD=initrd.img
+ROOT=/dev/vda
+EOF
+du -sh "$R" | sed 's/^/root file system: /'
+ls -l "$OUT/jacket-os.qcow2" "$OUT/vmlinuz" "$OUT/initrd.img" | awk '{print $5, $9}'
+unmount_all; rm -rf "$W"
+say "done: $OUT"

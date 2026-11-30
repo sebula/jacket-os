@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# jacket-inventory: what GPU software the guest has, as JSON for Jacket's app. Read-only, no packages needed.
+#   vendor           nvidia (the only one so far)
+#   driver           the GPU driver's version (nvidia-smi)
+#   stack, stack_version   the compute stack (CUDA) and the newest version the driver supports
+#   compiler, compiler_version, compiler_env   its compiler command (nvcc), version, and the environment it is from
+#   envs          each environment in /opt/jacket/envs: its Python, PyTorch, NVIDIA's libraries (pip packages)
+import glob, json, os, re, subprocess
+
+def sh(cmd, timeout=20):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+# Vendor-neutral keys: the app maps them with its vendor profile. NVIDIA only so far.
+out = {"vendor": "nvidia", "driver": None, "stack": "CUDA", "stack_version": None, "compiler": "nvcc",
+       "compiler_version": None, "compiler_env": None, "envs": []}
+# The driver version through the query interface (the header's wording changes between drivers: "Driver
+# Version" / "KMD Version", "CUDA Version" / "CUDA UMD Version").
+out["driver"] = sh("nvidia-smi --query-gpu=driver_version --format=csv,noheader").strip().splitlines()[0:1] or None
+if out["driver"]:
+    out["driver"] = out["driver"][0]
+m = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", sh("nvidia-smi"))
+out["stack_version"] = m.group(1) if m else None
+m = re.search(r"release ([\d.]+)", sh("/opt/jacket/bin/nvcc --version"))
+out["compiler_version"] = m.group(1) if m else None
+# Which environment the `nvcc` command comes from (/opt/jacket/bin/nvcc runs one by its real path).
+m = re.search(r"exec (\S+)", open("/opt/jacket/bin/nvcc").read()) if os.path.exists("/opt/jacket/bin/nvcc") else None
+out["compiler_env"] = None
+if m:
+    for d in glob.glob("/opt/jacket/envs/*"):
+        if os.path.realpath(m.group(1)).startswith(os.path.realpath(d) + "/"):
+            out["compiler_env"] = os.path.basename(d)
+
+# In each environment's own Python: its version and installed distributions (no import of torch: fast).
+PROBE = r"""
+import json, sys, importlib.metadata as md
+pk = {}
+for d in md.distributions():
+    n = (d.metadata["Name"] or "").lower().replace("_", "-")
+    if n in ("torch", "triton", "cuda-toolkit") or n.startswith("nvidia-"):
+        pk[n] = d.version
+print(json.dumps({"python": sys.version.split()[0], "packages": pk}))
+"""
+for d in sorted(glob.glob("/opt/jacket/envs/*")):
+    py = os.path.join(d, "bin", "python")
+    if not os.access(py, os.X_OK):
+        continue
+    try:
+        r = subprocess.run([py, "-c", PROBE], capture_output=True, text=True, timeout=30)
+        info = json.loads(r.stdout)
+    except Exception:
+        info = {"python": None, "packages": {}}
+    info["name"] = os.path.basename(d)
+    out["envs"].append(info)
+
+print(json.dumps(out))

@@ -1,0 +1,79 @@
+diff --git a/kernel-open/nvidia/nv-vm.c b/kernel-open/nvidia/nv-vm.c
+index 2b32e4b..df4b115 100644
+--- a/kernel-open/nvidia/nv-vm.c
++++ b/kernel-open/nvidia/nv-vm.c
+@@ -1070,6 +1070,8 @@ nv_free_system_pages
+             "NVRM: VM: %s: %u/%u order0 pages\n", __FUNCTION__, i * os_pages_in_page, at->num_pages);
+ }
+ 
++extern int nv_jacket_window_node;
++
+ NV_STATUS
+ nv_alloc_system_pages
+ (
+@@ -1108,7 +1110,8 @@ nv_alloc_system_pages
+         if (at->flags.node)
+         {
+             unsigned long ptr = 0ULL;
+-            NV_ALLOC_PAGES_NODE(ptr, at->node_id, at->order, gfp_mask);
++            NV_ALLOC_PAGES_NODE(ptr, at->node_id, at->order,
++                                gfp_mask | (nv_jacket_window_node ? __GFP_THISNODE : 0));
+             if (ptr != 0)
+             {
+                virt_addr = (unsigned long) page_address((void *)ptr);
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+index df5a5e0..d9985ef 100644
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -4028,6 +4028,10 @@ void NV_API_CALL nv_free_kernel_mapping(
+     }
+ }
+ 
++// Jacket: allocate the driver's system memory on the GPU's NUMA node, and only there.
++int nv_jacket_window_node = 0;
++module_param_named(jacket_window_node, nv_jacket_window_node, int, 0444);
++
+ NV_STATUS NV_API_CALL nv_alloc_pages(
+     nv_state_t *nv,
+     NvU32       page_count,
+@@ -4088,6 +4092,12 @@ NV_STATUS NV_API_CALL nv_alloc_pages(
+         at->flags.node = NV_TRUE;
+         at->node_id = node_id;
+     }
++    else if (nv_jacket_window_node && dev != NULL && dev_to_node(dev) != NUMA_NO_NODE)
++    {
++        // Jacket: system memory the card can reach is the device's NUMA node only.
++        at->flags.node = NV_TRUE;
++        at->node_id = dev_to_node(dev);
++    }
+ 
+     if (at->flags.contig)
+     {
+diff --git a/kernel-open/nvidia-uvm/uvm_pmm_sysmem.c b/kernel-open/nvidia-uvm/uvm_pmm_sysmem.c
+--- a/kernel-open/nvidia-uvm/uvm_pmm_sysmem.c
++++ b/kernel-open/nvidia-uvm/uvm_pmm_sysmem.c
+@@ -23,6 +23,10 @@
+ 
+ #include "uvm_gpu.h"
+ #include "uvm_pmm_sysmem.h"
++
++// Jacket: NUMA node of the card-visible guest memory; -1 is off.
++static int uvm_jacket_window_node = -1;
++module_param(uvm_jacket_window_node, int, 0444);
+ #include "uvm_kvmalloc.h"
+ #include "uvm_va_block.h"
+ #include "uvm_va_space.h"
+@@ -567,6 +571,13 @@
+     if (alloc_flags & UVM_CPU_CHUNK_ALLOC_FLAGS_ZERO)
+         kernel_alloc_flags |= __GFP_ZERO;
+ 
++    // Jacket: the card reaches only the guest memory it was given (one NUMA node). Put every CPU page
++    // UVM uses there, so the copy engines can read and write it.
++    if (uvm_jacket_window_node >= 0 && node_online(uvm_jacket_window_node)) {
++        nid = uvm_jacket_window_node;
++        kernel_alloc_flags |= __GFP_THISNODE;
++    }
++
+     if (nid == NUMA_NO_NODE) {
+         page = alloc_pages(kernel_alloc_flags, get_order(alloc_size));
+     }

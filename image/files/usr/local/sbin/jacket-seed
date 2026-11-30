@@ -1,0 +1,16 @@
+#!/bin/sh
+# jacket-seed: at each boot, applies what the Mac passes to the GPU machine through QEMU's fw_cfg
+# (opt/jacket/seed): the Mac user's twin in the guest (same name and uid), its SSH keys, the shared Mac
+# folder. Also makes the SSH host keys on first boot (the image ships none). The seed is key=value lines:
+#   user=<name>  uid=<n>  gid=<n>  share=<path, default /Users>  key=<an SSH public key; may repeat>
+set -e
+ssh-keygen -A >/dev/null
+F=/sys/firmware/qemu_fw_cfg/by_name/opt/jacket/seed/raw
+[ -e "$F" ] || modprobe qemu_fw_cfg 2>/dev/null || true
+[ -e "$F" ] || { echo "jacket-seed: no seed from the Mac"; exit 0; }
+get() { sed -n "s/^$1=//p" "$F"; }
+NAME=$(get user | head -1); UID_=$(get uid | head -1); GID_=$(get gid | head -1); SHARE=$(get share | head -1)
+echo "$NAME" | grep -Eq '^[a-z_][a-z0-9_.-]{0,31}$' || { echo "jacket-seed: bad user name"; exit 1; }
+echo "$UID_$GID_" | grep -Eq '^[0-9]+$' || { echo "jacket-seed: bad uid or gid"; exit 1; }
+mkdir -p /run/jacket && umask 077 && get key > /run/jacket/keys
+KEYS=/run/jacket/keys /usr/local/sbin/jacket-user "$NAME" "$UID_" "$GID_" "${SHARE:-/Users}"

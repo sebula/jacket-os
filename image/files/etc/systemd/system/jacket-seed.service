@@ -1,0 +1,12 @@
+[Unit]
+Description=Settings from the Mac (Jacket): user, SSH key, shared folder
+After=local-fs.target
+Before=ssh.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/jacket-seed
+
+[Install]
+WantedBy=multi-user.target

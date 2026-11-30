@@ -1,0 +1,21 @@
+# Debian packages in the image, on top of mmdebstrap's minbase variant.
+# Boot and services
+linux-image-cloud-arm64
+initramfs-tools
+systemd-sysv
+udev
+dbus
+libpam-systemd
+systemd-resolved
+kmod
+e2fsprogs
+procps
+# Reaching the machine from the Mac
+openssh-server
+sudo
+iproute2
+ca-certificates
+# Jacket's guest tools (jacket-inventory, jacket-install) and NVIDIA's installer (zstd)
+python3
+python3-venv
+zstd

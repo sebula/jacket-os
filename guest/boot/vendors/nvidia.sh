@@ -1,0 +1,61 @@
+#!/bin/sh
+# vendors/nvidia.sh start|stop: NVIDIA's driver in the guest, run by jacket-guest-boot.sh for an NVIDIA
+# card (jacket-gpu.service).
+#   start: if the forwarded card is there, load nvidia.ko (NVreg_EnableMSI=0 jacket_window_node=1) and
+#          nvidia-uvm.ko, and make the /dev/nvidia* nodes. Does nothing when the card is absent or the
+#          driver already loaded.
+#   stop:  unload nvidia-uvm and nvidia, which shuts the card's GSP down cleanly; a guest stopped with the
+#          driver loaded leaves GSP running, and the card then needs a reset before the next boot.
+#   install <NVIDIA-Linux-aarch64-VERSION.run>: NVIDIA's driver software (libraries, nvidia-smi, GSP firmware)
+#          from NVIDIA's installer, which the user downloaded from NVIDIA in Jacket's app. Not the kernel
+#          modules (the image has them, with Jacket's patch), so the installer's version must match theirs.
+# The patched modules: installed with the kernel (Jacket's image: modprobe finds them), or built by hand in
+# NV_DIR (default /home/ubuntu/nv/kernel-open) on a guest set up with setup.sh.
+# /etc/default/jacket-gpu may set NV_DIR and NV_EXTRA (more nvidia.ko options, e.g.
+# NV_EXTRA="NVreg_RegistryDwords=RMPcieLinkSpeed=0x15").
+[ -f /etc/default/jacket-gpu ] && . /etc/default/jacket-gpu
+NV_DIR=${NV_DIR:-/home/ubuntu/nv/kernel-open}
+log() { echo "jacket-gpu: $*"; }
+# load <module> <options...>: the installed module if there is one, else the one built in NV_DIR.
+load() {
+  M=$1; shift
+  if modinfo "$M" >/dev/null 2>&1; then modprobe "$M" "$@"
+  else modprobe ecdh_generic; modprobe ecc; insmod "$NV_DIR/$M.ko" "$@"; fi
+}
+
+case "$1" in
+start)
+  if grep -q '^nvidia ' /proc/modules; then log "nvidia already loaded"; else
+    log "loading nvidia NVreg_EnableMSI=0 jacket_window_node=1 $NV_EXTRA"
+    load nvidia NVreg_EnableMSI=0 jacket_window_node=1 $NV_EXTRA || { log "nvidia failed to load"; exit 1; }
+  fi
+  # uvm_jacket_window_node: UVM's own CPU pages (managed memory) on the card-visible node too.
+  grep -q '^nvidia_uvm ' /proc/modules ||
+    load nvidia-uvm uvm_jacket_window_node=${JACKET_WINDOW_NODE:-1} || { log "nvidia-uvm failed to load"; exit 1; }
+  major() { awk -v n="$1" '$2 == n { print $1 }' /proc/devices; }
+  M=$(major nvidia); U=$(major nvidia-uvm)
+  [ -e /dev/nvidiactl ] || mknod -m 666 /dev/nvidiactl c "$M" 255
+  [ -e /dev/nvidia0 ] || mknod -m 666 /dev/nvidia0 c "$M" 0
+  [ -e /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$U" 0
+  [ -e /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$U" 1
+  if command -v nvidia-smi >/dev/null; then log "ready: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1)"
+  else log "kernel driver loaded; NVIDIA's driver software is not installed yet"; fi
+  ;;
+stop)
+  grep -q '^nvidia_uvm ' /proc/modules && rmmod nvidia_uvm
+  grep -q '^nvidia ' /proc/modules && { rmmod nvidia && log "nvidia unloaded, GSP shut down" || log "nvidia did not unload (in use?)"; }
+  exit 0
+  ;;
+install)
+  RUN=${2:?NVIDIA-Linux-aarch64-VERSION.run}
+  HAVE=$(modinfo -F version nvidia 2>/dev/null || true)
+  case "$RUN" in *"-$HAVE.run") ;; *) log "the kernel modules are $HAVE; the installer must be that version"; exit 1 ;; esac
+  sh "$RUN" --silent --no-kernel-modules --no-kernel-module-source --skip-module-load --skip-depmod \
+    --no-x-check --no-opengl-files --no-wine-files --no-drm --no-peermem --no-libglx-indirect \
+    --no-install-libglvnd --no-nvidia-modprobe --no-distro-scripts --no-rpms --no-check-for-alternate-installs \
+    --tmpdir=/var/tmp --log-file-name=/var/log/nvidia-installer.log || { log "NVIDIA's installer failed: /var/log/nvidia-installer.log"; exit 1; }
+  # The card could not start without the firmware when the driver loaded at boot: reload it.
+  "$0" stop && "$0" start
+  ;;
+*) echo "usage: $0 start|stop|install <run-file>" >&2; exit 2 ;;
+esac

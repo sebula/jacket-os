@@ -1,0 +1,45 @@
+# Builds the GPU machine image on every push (a check that it still builds), and on a tag (v*) publishes it as a
+# release with the source of everything open-source in it (Debian's source packages, NVIDIA's module source and
+# Jacket's patch).
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # releases
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q mmdebstrap debian-archive-keyring qemu-utils e2fsprogs curl patch
+      - name: Scripts
+        run: for f in build.sh sources.sh guest/setup.sh guest/user.sh guest/boot/*.sh guest/boot/vendors/*.sh image/files/usr/local/sbin/*; do sh -n "$f"; done
+      - name: Image
+        run: sudo ./build.sh out
+      - name: Sources
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          sudo ./sources.sh out
+          sudo tar -C out -cf out/jacket-os-sources.tar sources nvidia
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file out/manifest.txt \
+            out/jacket-os.qcow2 out/vmlinuz out/initrd.img out/machine.conf out/manifest.txt out/jacket-os-sources.tar
+      - name: Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest
+          path: out/manifest.txt

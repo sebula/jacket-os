@@ -1,0 +1,17 @@
+#!/bin/sh
+# jacket-run <command...>: run a CUDA program in the guest so the card can reach what it needs.
+# The rest of the guest is kept off the card-visible NUMA node (see guest/setup.sh); this runs the
+# command in its own scope (jacket.slice) allowed both nodes, as the calling user, with libjacketreg.so
+# preloaded (guest/lib/jacket_reg.c). Its CPUs are on node 0, so it uses node 0 first; only memory registered
+# with NVIDIA's driver, and the drivers' own allocations for it, go to the window node.
+# Environment: JACKET_REG (path of libjacketreg.so, default /usr/local/lib/libjacketreg.so),
+# JACKET_WINDOW_NODE (default 1), JACKET_UNIT (a name for the scope, e.g. to stop it with systemctl).
+set -e
+REG=${JACKET_REG:-/usr/local/lib/libjacketreg.so}
+NODE=${JACKET_WINDOW_NODE:-1}
+[ $# -gt 0 ] || { echo "usage: jacket-run <command...>" >&2; exit 2; }
+exec sudo systemd-run --quiet --scope --slice=jacket.slice -p AllowedMemoryNodes=0-$NODE \
+  ${JACKET_UNIT:+--unit=$JACKET_UNIT} \
+  --uid="$(id -u)" --gid="$(id -g)" -- \
+  env HOME="$HOME" PATH="$PATH" LD_PRELOAD="$REG" JACKET_WINDOW_NODE="$NODE" \
+  ${JACKET_REG_LOG:+JACKET_REG_LOG=$JACKET_REG_LOG} "$@"

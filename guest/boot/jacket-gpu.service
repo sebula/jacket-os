@@ -1,0 +1,15 @@
+[Unit]
+Description=NVIDIA driver for the forwarded card (Jacket)
+After=systemd-modules-load.service local-fs.target
+# Stopped late at shutdown, so CUDA programs are gone first and the driver unloads cleanly.
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/jacket-guest-boot.sh start
+ExecStop=/usr/local/sbin/jacket-guest-boot.sh stop
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
