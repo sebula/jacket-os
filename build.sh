@@ -87,7 +87,9 @@ install -m 755 "$G/boot/jacket-guest-boot.sh" "$R/usr/local/sbin/jacket-guest-bo
 install -m 644 "$G/boot/jacket-gpu.service" "$R/etc/systemd/system/jacket-gpu.service"
 install -d "$R/usr/local/lib/jacket"
 for v in "$G"/boot/vendors/*.sh; do install -m 755 "$v" "$R/usr/local/lib/jacket/vendor-$(basename "$v")"; done
-for b in "$G"/bin/*; do install -m 755 "$b" "$R/usr/local/bin/$(basename "$b")"; done
+for b in "$G"/bin/*; do   # files only (a stray __pycache__ folder failed CI)
+  if [ -f "$b" ]; then install -m 755 "$b" "$R/usr/local/bin/$(basename "$b")"; fi
+done
 install -m 755 "$G/user.sh" "$R/usr/local/sbin/jacket-user"
 install -m 644 "$W/build/src/libjacketreg.so" "$R/usr/local/lib/libjacketreg.so"
 install -d "$R/opt/jacket/bin" "$R/mnt/data"
