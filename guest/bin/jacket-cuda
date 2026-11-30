@@ -4,7 +4,8 @@
 # runs it after the user accepted the licences; nothing here asks. Standard library only.
 #
 #   jacket-cuda versions              the toolkits that can be installed, as JSON: the newest release of each
-#                                     version from 12.8 (the first for the guest's GCC 14) up to what the driver runs
+#                                     version from 13.0 up to what the driver runs (CUDA 12's math headers clash
+#                                     with Debian 13's glibc 2.41: nothing including math.h compiles; 2026-11-30)
 #   jacket-cuda install <x.y>         the toolkit: compiler (nvcc), runtime, headers, tools; GCC for nvcc if missing
 #   jacket-cuda add <x.y> <library>   cublas | cufft | curand | cusparse | cusolver | npp | nvjpeg | cudnn | nccl
 #   jacket-cuda remove <x.y> [library]
@@ -22,13 +23,16 @@ CUDNN = "https://developer.download.nvidia.com/compute/cudnn/redist/"
 PREFIX = "/usr/local"
 PLATFORM = "linux-sbsa"            # NVIDIA's name for arm64 Linux
 TARGET = "targets/sbsa-linux"      # where NVIDIA's own installer puts include/ and lib/
-OLDEST = (12, 8)
+OLDEST = (13, 0)   # CUDA 12.x: its headers clash with glibc 2.41 (cospi, sinpi); 13.0 compiles and runs
 LIBRARIES = {                      # library -> NVIDIA's components (cusolver needs cublas and cusparse)
     "cublas": ["libcublas"], "cufft": ["libcufft"], "curand": ["libcurand"], "cusparse": ["libcusparse"],
     "cusolver": ["libcublas", "libcusparse", "libcusolver"], "npp": ["libnpp"], "nvjpeg": ["libnvjpeg"],
     "cudnn": [], "nccl": [],
 }
 LIB_COMPONENTS = {c for cs in LIBRARIES.values() for c in cs}
+# CUDA's own pieces: the index also lists data-centre tools (networking firmware, fabric manager, ...) with some
+# releases (seen in 12.9.2: mft, nvlsm, collectx_bringup).
+CUDA_PART = re.compile(r"^(cuda_|lib|cccl$)")
 # Not part of a toolkit here: profilers and debuggers with their own licence, Jetson-only and storage pieces, the
 # driver itself (the user installs NVIDIA's driver software separately), documentation and samples.
 SKIP = re.compile(r"^(nsight_.*|cuda_gdb|cuda_compat.*|libcudla|libcufile|libcuobjclient|cuda_sandbox_dev|"
@@ -220,7 +224,7 @@ def cmd_install(xy):
     need_gcc()
     os.makedirs(tk(xy), exist_ok=True)
     rec = record(xy) or {"version": xy, "release": release, "components": {}, "libraries": {}}
-    names = sorted(n for n, c in mf.items() if isinstance(c, dict) and PLATFORM in c
+    names = sorted(n for n, c in mf.items() if isinstance(c, dict) and PLATFORM in c and CUDA_PART.match(n)
                    and n not in LIB_COMPONENTS and not SKIP.match(n))
     install_components(xy, rec, mf, names)
     links(tk(xy))
