@@ -35,7 +35,7 @@ sudo ./sources.sh out    # out/sources/: Debian source packages for exactly what
 ```
 
 `SUITE` (default `trixie`), `MIRROR` (a `snapshot.debian.org` URL pins every package) and `SIZE` (the sparse
-disk, default 32G) change the build. CI builds the image on every push; a `v*` tag publishes a release with the
+disk, default 256G: a limit; the file grows only with what is written) change the build. CI builds the image on every push; a `v*` tag publishes a release with the
 image and all its sources.
 
 ## Booting

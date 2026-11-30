@@ -13,13 +13,14 @@
 # sources.sh <out-dir> then fetches the source of every Debian package in the image.
 #
 # SUITE (default trixie), MIRROR (default deb.debian.org; a snapshot.debian.org URL pins the packages),
-# SIZE (the disk's size, default 32G; it is sparse).
+# SIZE (the disk's size as Linux sees it, default 256G: a limit, not a reservation; the file on the Mac grows only
+# with what is written).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "${1:?out dir}" && cd "$1" && pwd)
 SUITE=${SUITE:-trixie}
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
-SIZE=${SIZE:-32G}
+SIZE=${SIZE:-256G}
 NV=$(cat "$HERE/nvidia/VERSION")
 [ "$(id -u)" = 0 ] || { echo "build.sh: run as root"; exit 1; }
 [ "$(uname -m)" = aarch64 ] || { echo "build.sh: needs an arm64 machine"; exit 1; }
