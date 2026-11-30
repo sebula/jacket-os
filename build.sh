@@ -90,7 +90,7 @@ for v in "$G"/boot/vendors/*.sh; do install -m 755 "$v" "$R/usr/local/lib/jacket
 for b in "$G"/bin/*; do install -m 755 "$b" "$R/usr/local/bin/$(basename "$b")"; done
 install -m 755 "$G/user.sh" "$R/usr/local/sbin/jacket-user"
 install -m 644 "$W/build/src/libjacketreg.so" "$R/usr/local/lib/libjacketreg.so"
-install -d "$R/opt/jacket/bin" "$R/opt/jacket/envs" "$R/mnt/data"
+install -d "$R/opt/jacket/bin" "$R/mnt/data"
 cp -R "$HERE/image/files/." "$R/"
 
 say "configuration"

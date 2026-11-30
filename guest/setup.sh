@@ -14,8 +14,8 @@ for v in "$HERE"/boot/vendors/*.sh; do                  # one start/stop script 
 done
 install -m 755 "$HERE/bin/jacket-run" /usr/local/bin/jacket-run
 install -m 755 "$HERE/bin/jacket-inventory" /usr/local/bin/jacket-inventory   # GPU software, for Jacket's app
-install -m 755 "$HERE/bin/jacket-install" /usr/local/bin/jacket-install       # installs it, from the app
-mkdir -p /opt/jacket/bin /opt/jacket/envs
+install -m 755 "$HERE/bin/jacket-cuda" /usr/local/bin/jacket-cuda             # CUDA toolkits, from the app
+mkdir -p /opt/jacket/bin
 NODE=${1:-1}
 for unit in system.slice user.slice init.scope; do
   systemctl set-property "$unit" AllowedMemoryNodes=0

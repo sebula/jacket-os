@@ -15,7 +15,7 @@ openssh-server
 sudo
 iproute2
 ca-certificates
-# Jacket's guest tools (jacket-inventory, jacket-install) and NVIDIA's installer (zstd)
+# Jacket's guest tools (jacket-inventory, jacket-cuda) and NVIDIA's installer (zstd)
 python3
 python3-venv
 zstd

@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# jacket-cuda: CUDA toolkits in the GPU machine, side by side as NVIDIA installs them (/usr/local/cuda-<x.y>), from
+# NVIDIA's own component archives (developer.download.nvidia.com, checked against NVIDIA's sha256). Jacket's app
+# runs it after the user accepted the licences; nothing here asks. Standard library only.
+#
+#   jacket-cuda versions              the toolkits that can be installed, as JSON: the newest release of each
+#                                     version from 12.8 (the first for the guest's GCC 14) up to what the driver runs
+#   jacket-cuda install <x.y>         the toolkit: compiler (nvcc), runtime, headers, tools; GCC for nvcc if missing
+#   jacket-cuda add <x.y> <library>   cublas | cufft | curand | cusparse | cusolver | npp | nvjpeg | cudnn | nccl
+#   jacket-cuda remove <x.y> [library]
+#   jacket-cuda default <x.y>         /usr/local/cuda points to it; programs run without a project's choice use it
+#
+# A project picks its toolkit in .jacket (cuda = "x.y"); jacket-run sets CUDA_HOME, PATH and LD_LIBRARY_PATH for it.
+# What each toolkit holds is recorded in /usr/local/cuda-<x.y>/jacket.json (jacket-inventory reads it).
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
+
+CUDA = "https://developer.download.nvidia.com/compute/cuda/redist/"
+CUDNN = "https://developer.download.nvidia.com/compute/cudnn/redist/"
+PREFIX = "/usr/local"
+PLATFORM = "linux-sbsa"            # NVIDIA's name for arm64 Linux
+TARGET = "targets/sbsa-linux"      # where NVIDIA's own installer puts include/ and lib/
+OLDEST = (12, 8)
+LIBRARIES = {                      # library -> NVIDIA's components (cusolver needs cublas and cusparse)
+    "cublas": ["libcublas"], "cufft": ["libcufft"], "curand": ["libcurand"], "cusparse": ["libcusparse"],
+    "cusolver": ["libcublas", "libcusparse", "libcusolver"], "npp": ["libnpp"], "nvjpeg": ["libnvjpeg"],
+    "cudnn": [], "nccl": [],
+}
+LIB_COMPONENTS = {c for cs in LIBRARIES.values() for c in cs}
+# Not part of a toolkit here: profilers and debuggers with their own licence, Jetson-only and storage pieces, the
+# driver itself (the user installs NVIDIA's driver software separately), documentation and samples.
+SKIP = re.compile(r"^(nsight_.*|cuda_gdb|cuda_compat.*|libcudla|libcufile|libcuobjclient|cuda_sandbox_dev|"
+                  r"cuda_documentation|cuda_demo_suite|.*samples.*|nvidia_.*|fabricmanager|imex|libnvidia_.*|"
+                  r"visual_tools|cuda_ctadvisor)$")
+
+
+def say(*a):
+    print("jacket-cuda:", *a, flush=True)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def vkey(v):
+    return [int(x) for x in re.findall(r"\d+", v)]
+
+
+def fetch(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read()
+
+
+def driver_max():
+    """The newest CUDA the installed driver runs (nvidia-smi's header), as (major, minor)."""
+    try:
+        out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return None
+    m = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def releases():
+    """Every CUDA release NVIDIA lists, newest first, e.g. ['13.5.0', '13.4.3', ...]."""
+    names = set(re.findall(r"redistrib_(\d+\.\d+\.\d+)\.json", fetch(CUDA).decode()))
+    return sorted(names, key=vkey, reverse=True)
+
+
+def newest_release(xy):
+    for r in releases():
+        if r.startswith(xy + "."):
+            return r
+    die(f"NVIDIA lists no CUDA {xy}")
+
+
+def manifest(release):
+    return json.loads(fetch(CUDA + f"redistrib_{release}.json"))
+
+
+def tk(xy):
+    return f"{PREFIX}/cuda-{xy}"
+
+
+def record(xy):
+    p = tk(xy) + "/jacket.json"
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+def save(xy, rec):
+    with open(tk(xy) + "/jacket.json.new", "w") as f:
+        json.dump(rec, f, indent=1)
+    os.replace(tk(xy) + "/jacket.json.new", tk(xy) + "/jacket.json")
+
+
+def download(url, sha256, size, label):
+    """Into a temporary file, checked against NVIDIA's sha256; returns its path."""
+    say(f"downloading {label} ({int(size) >> 20} MB)")
+    fd, path = tempfile.mkstemp(dir="/var/tmp", prefix="jacket-cuda-")
+    h = hashlib.sha256()
+    with os.fdopen(fd, "wb") as f, urllib.request.urlopen(url, timeout=120) as r:
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+            f.write(b)
+    if h.hexdigest() != sha256:
+        os.unlink(path)
+        die(f"{label}: checksum does not match NVIDIA's; not installed")
+    return path
+
+
+def place(top, rel, name):
+    """Where a file of an archive goes in the toolkit: include/ and lib/ under the target folder, licences in
+    licenses/, the rest (bin, nvvm, share, ...) at the top, as NVIDIA's installer lays it out."""
+    parts = rel.split("/")
+    if parts[0] in ("include", "lib"):
+        return os.path.join(top, TARGET, *parts)
+    if len(parts) == 1 and parts[0].upper().startswith("LICENSE"):
+        return os.path.join(top, "licenses", name + "-" + parts[0])
+    return os.path.join(top, *parts)
+
+
+def unpack_tar(path, top, name):
+    files = []
+    with tarfile.open(path, "r:xz") as t:
+        for m in t.getmembers():
+            rel = m.name.split("/", 1)[1] if "/" in m.name else ""
+            if not rel or m.isdir():
+                continue
+            if not (m.isfile() or m.issym()):
+                continue
+            dest = place(top, rel, name)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.lexists(dest):
+                os.unlink(dest)
+            if m.issym():
+                if os.path.isabs(m.linkname) or ".." in m.linkname.split("/"):
+                    continue                                  # links stay inside their folder
+                os.symlink(m.linkname, dest)
+            else:
+                with t.extractfile(m) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(dest, m.mode & 0o755 | 0o644)
+            files.append(os.path.relpath(dest, top))
+    os.unlink(path)
+    return files
+
+
+def links(top):
+    """include and lib64 at the top, as NVIDIA's installer makes them."""
+    for name, target in (("include", TARGET + "/include"), ("lib64", TARGET + "/lib")):
+        os.makedirs(os.path.join(top, target), exist_ok=True)
+        p = os.path.join(top, name)
+        if not os.path.lexists(p):
+            os.symlink(target, p)
+
+
+def install_components(xy, rec, mf, names):
+    top = tk(xy)
+    for name in names:
+        if name in rec["components"]:
+            continue
+        c = mf.get(name, {})
+        a = c.get(PLATFORM)
+        if not isinstance(a, dict) or "relative_path" not in a:
+            continue
+        files = unpack_tar(download(CUDA + a["relative_path"], a["sha256"], a.get("size", 0), name), top, name)
+        rec["components"][name] = {"version": c.get("version"), "licence": c.get("license"), "files": files}
+        save(xy, rec)
+
+
+def need_gcc():
+    if shutil.which("g++"):
+        return
+    say("installing GCC (nvcc's host compiler) from Debian")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    for cmd in (["apt-get", "update", "-qq"], ["apt-get", "install", "-y", "-qq", "g++"]):
+        if subprocess.run(cmd, env=env).returncode:
+            die("could not install GCC")
+
+
+def cmd_versions():
+    mx = driver_max()
+    newest = {}
+    for r in releases():
+        xy = ".".join(r.split(".")[:2])
+        newest.setdefault(xy, r)
+    ok = [{"version": xy, "release": r} for xy, r in newest.items()
+          if tuple(vkey(xy)) >= OLDEST and (mx is None or tuple(vkey(xy)) <= mx)]
+    print(json.dumps({"driver_max": "%d.%d" % mx if mx else None, "versions": ok}))
+
+
+def cmd_install(xy):
+    release = newest_release(xy)
+    mf = manifest(release)
+    need_gcc()
+    os.makedirs(tk(xy), exist_ok=True)
+    rec = record(xy) or {"version": xy, "release": release, "components": {}, "libraries": {}}
+    names = sorted(n for n, c in mf.items() if isinstance(c, dict) and PLATFORM in c
+                   and n not in LIB_COMPONENTS and not SKIP.match(n))
+    install_components(xy, rec, mf, names)
+    links(tk(xy))
+    if not os.path.exists(f"{PREFIX}/cuda"):
+        cmd_default(xy)
+    say(f"CUDA {release} installed in {tk(xy)}")
+
+
+def cmd_add(xy, lib):
+    rec = record(xy) or die(f"CUDA {xy} is not installed")
+    if lib not in LIBRARIES:
+        die("libraries: " + " ".join(LIBRARIES))
+    if lib == "cudnn":
+        add_cudnn(xy, rec)
+    elif lib == "nccl":
+        add_nccl(xy, rec)
+    else:
+        install_components(xy, rec, manifest(rec["release"]), LIBRARIES[lib])
+        for name, comps in LIBRARIES.items():          # cusolver brings cublas and cusparse too
+            if comps and all(c in rec["components"] for c in comps) and (name == lib or len(comps) == 1):
+                rec["libraries"][name] = rec["components"][comps[-1]]["version"]
+    save(xy, rec)
+    say(f"{lib} {rec['libraries'][lib]} added to CUDA {xy}")
+
+
+def add_cudnn(xy, rec):
+    """The newest cuDNN with a build for this CUDA major version."""
+    variant = "cuda" + xy.split(".")[0]
+    for r in sorted(set(re.findall(r"redistrib_(\d+\.\d+\.\d+)\.json", fetch(CUDNN).decode())), key=vkey, reverse=True):
+        c = json.loads(fetch(CUDNN + f"redistrib_{r}.json")).get("cudnn", {})
+        a = c.get(PLATFORM, {}).get(variant)
+        if a:
+            files = unpack_tar(download(CUDNN + a["relative_path"], a["sha256"], a.get("size", 0), "cudnn"),
+                               tk(xy), "cudnn")
+            rec["components"]["cudnn"] = {"version": c.get("version"), "licence": c.get("license"), "files": files}
+            rec["libraries"]["cudnn"] = c.get("version")
+            return
+    die(f"NVIDIA lists no cuDNN for CUDA {xy}")
+
+
+def add_nccl(xy, rec):
+    """NCCL (BSD-3-Clause) from NVIDIA's own wheel on PyPI, the build for this CUDA major version."""
+    pkg = "nvidia-nccl-cu" + xy.split(".")[0]
+    info = json.loads(fetch(f"https://pypi.org/pypi/{pkg}/json"))
+    wheel = next((f for f in info["urls"] if f["filename"].endswith(".whl") and "aarch64" in f["filename"]), None)
+    if not wheel:
+        die(f"{pkg}: no arm64 build")
+    path = download(wheel["url"], wheel["digests"]["sha256"], wheel["size"], "nccl")
+    top, files = tk(xy), []
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            m = re.match(r"nvidia/nccl/(include|lib)/(.+)$", n)
+            if not m or n.endswith("/"):
+                continue
+            dest = os.path.join(top, TARGET, m.group(1), m.group(2))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(n) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+            files.append(os.path.relpath(dest, top))
+    os.unlink(path)
+    so = os.path.join(top, TARGET, "lib", "libnccl.so")
+    if not os.path.lexists(so) and os.path.exists(so + ".2"):
+        os.symlink("libnccl.so.2", so)
+        files.append(os.path.relpath(so, top))
+    rec["components"]["nccl"] = {"version": info["info"]["version"], "licence": "BSD-3-Clause", "files": files}
+    rec["libraries"]["nccl"] = info["info"]["version"]
+
+
+def cmd_remove(xy, lib=None):
+    rec = record(xy) or die(f"CUDA {xy} is not installed")
+    if lib is None:
+        shutil.rmtree(tk(xy))
+        cur = os.path.realpath(f"{PREFIX}/cuda") if os.path.lexists(f"{PREFIX}/cuda") else None
+        if cur == os.path.realpath(tk(xy)) or (cur and not os.path.exists(cur)):
+            os.unlink(f"{PREFIX}/cuda")
+            rest = sorted((d[5:] for d in os.listdir(PREFIX) if re.match(r"cuda-\d+\.\d+$", d)), key=vkey)
+            if rest:
+                cmd_default(rest[-1])
+        say(f"CUDA {xy} removed")
+        return
+    keep = {c for l, cs in LIBRARIES.items() if l != lib and l in rec["libraries"] for c in cs}
+    for c in (LIBRARIES.get(lib) or [lib]):
+        if c in keep or c not in rec["components"]:
+            continue
+        for f in rec["components"].pop(c)["files"]:
+            p = os.path.join(tk(xy), f)
+            if os.path.lexists(p):
+                os.unlink(p)
+    rec["libraries"].pop(lib, None)
+    save(xy, rec)
+    say(f"{lib} removed from CUDA {xy}")
+
+
+def cmd_default(xy):
+    if not record(xy):
+        die(f"CUDA {xy} is not installed")
+    tmp = f"{PREFIX}/.cuda-link"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(f"cuda-{xy}", tmp)
+    os.replace(tmp, f"{PREFIX}/cuda")
+    with open("/etc/ld.so.conf.d/jacket-cuda.conf", "w") as f:
+        f.write(f"{PREFIX}/cuda/lib64\n")
+    subprocess.run(["ldconfig"])
+    say(f"default CUDA: {xy}")
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print("".join(l[2:] for l in open(__file__) if l.startswith("# ")))
+        return
+    if a[0] == "versions":
+        return cmd_versions()
+    if os.geteuid() != 0:
+        die("run as root (sudo)")
+    ok_xy = len(a) > 1 and re.fullmatch(r"\d+\.\d+", a[1])
+    if not ok_xy:
+        die("usage: jacket-cuda install|add|remove|default <x.y> ...", 2)
+    lock = open("/run/jacket-cuda.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if a[0] == "install":
+        cmd_install(a[1])
+    elif a[0] == "add" and len(a) == 3:
+        cmd_add(a[1], a[2])
+    elif a[0] == "remove":
+        cmd_remove(a[1], a[2] if len(a) > 2 else None)
+    elif a[0] == "default":
+        cmd_default(a[1])
+    else:
+        die("usage: jacket-cuda install|add|remove|default <x.y> ...", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

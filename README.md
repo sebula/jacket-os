@@ -20,7 +20,7 @@ nvidia/
   VERSION                NVIDIA's open-gpu-kernel-modules release the modules are built from
   window-node.patch      Jacket's patch: system memory for the card on the card-visible NUMA node
 guest/                   Jacket's tools in the guest
-  bin/                   jacket-run, jacket-inventory, jacket-install
+  bin/                   jacket-run, jacket-inventory, jacket-cuda (CUDA toolkits side by side)
   boot/                  jacket-gpu.service, jacket-guest-boot.sh and one script per GPU vendor (vendors/)
   lib/jacket_reg.c       libjacketreg.so, an LD_PRELOAD for CUDA programs
   user.sh                the Mac user's twin in the guest (installed as jacket-user)

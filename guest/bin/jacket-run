@@ -5,13 +5,21 @@
 # preloaded (guest/lib/jacket_reg.c). Its CPUs are on node 0, so it uses node 0 first; only memory registered
 # with NVIDIA's driver, and the drivers' own allocations for it, go to the window node.
 # Environment: JACKET_REG (path of libjacketreg.so, default /usr/local/lib/libjacketreg.so),
-# JACKET_WINDOW_NODE (default 1), JACKET_UNIT (a name for the scope, e.g. to stop it with systemctl).
+# JACKET_WINDOW_NODE (default 1), JACKET_UNIT (a name for the scope, e.g. to stop it with systemctl),
+# JACKET_CUDA (x.y: the project's CUDA toolkit, /usr/local/cuda-x.y; default /usr/local/cuda when there is one).
 set -e
 REG=${JACKET_REG:-/usr/local/lib/libjacketreg.so}
 NODE=${JACKET_WINDOW_NODE:-1}
 [ $# -gt 0 ] || { echo "usage: jacket-run <command...>" >&2; exit 2; }
+CUDA_DIR=/usr/local/cuda${JACKET_CUDA:+-$JACKET_CUDA}
+if [ -d "$CUDA_DIR" ]; then
+  CUDA_HOME=$CUDA_DIR; PATH=$CUDA_DIR/bin:$PATH; LD_LIBRARY_PATH=$CUDA_DIR/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+elif [ -n "${JACKET_CUDA:-}" ]; then
+  echo "jacket: this project uses CUDA $JACKET_CUDA, which is not installed (Jacket > Software)" >&2; exit 127
+fi
 exec sudo systemd-run --quiet --scope --slice=jacket.slice -p AllowedMemoryNodes=0-$NODE \
   ${JACKET_UNIT:+--unit=$JACKET_UNIT} \
   --uid="$(id -u)" --gid="$(id -g)" -- \
   env HOME="$HOME" PATH="$PATH" LD_PRELOAD="$REG" JACKET_WINDOW_NODE="$NODE" \
+  ${CUDA_HOME:+CUDA_HOME=$CUDA_HOME LD_LIBRARY_PATH=$LD_LIBRARY_PATH} \
   ${JACKET_REG_LOG:+JACKET_REG_LOG=$JACKET_REG_LOG} "$@"
