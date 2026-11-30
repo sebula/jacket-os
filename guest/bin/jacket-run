@@ -17,7 +17,7 @@ CUDA_DIR=/usr/local/cuda${JACKET_CUDA:+-$JACKET_CUDA}
 if [ -d "$CUDA_DIR" ]; then
   CUDA_HOME=$CUDA_DIR; PATH=$CUDA_DIR/bin:$PATH; LD_LIBRARY_PATH=$CUDA_DIR/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 elif [ -n "${JACKET_CUDA:-}" ]; then
-  echo "jacket: this project uses CUDA $JACKET_CUDA, which is not installed (Jacket > Software)" >&2; exit 127
+  echo "jacket: CUDA $JACKET_CUDA is not installed (Jacket > Software)" >&2; exit 127
 fi
 # Model and dataset caches on the Mac (Hugging Face, PyTorch); Linux programs and packages stay in the GPU machine.
 if [ -n "${JACKET_MAC_HOME:-}" ] && [ -d "$JACKET_MAC_HOME" ]; then
