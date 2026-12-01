@@ -21,7 +21,8 @@ if ! cmp -s "$HERE/boot/jacket-gpu.service" /etc/systemd/system/jacket-gpu.servi
 fi
 if [ -f "$HERE/packages" ]; then
   MISSING=$(grep -v '^#' "$HERE/packages" | while read -r p; do
-    [ -z "$p" ] || dpkg -s "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done)
+    # (installed, not merely known: a removed package keeps its entry while its configuration files remain)
+    [ -z "$p" ] || [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" = installed ] || printf '%s ' "$p"; done)
   if [ -n "$MISSING" ]; then
     echo "installing $MISSING"
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $MISSING

@@ -19,6 +19,8 @@ ca-certificates
 python3
 python3-venv
 zstd
-# containers handed over from the Mac's Docker (Jacket's app brings the service): a runtime, and NFS to mount their files
+# containers handed over from the Mac's Docker (Jacket's app brings the service): a runtime, NFS to mount their
+# files, and nftables to carry their programs' network to the container
 crun
 nfs-common
+nftables
