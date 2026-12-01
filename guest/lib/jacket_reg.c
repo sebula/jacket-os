@@ -16,12 +16,11 @@
  * Environment: JACKET_WINDOW_NODE (default 1), JACKET_REG_LOG=1 to print each move, 2 every NVIDIA ioctl.
  * Build in the guest (headers: NVIDIA's, MIT, from open-gpu-kernel-modules 615.78.08):
  *   gcc -O2 -shared -fPIC -I<src/common/sdk/nvidia/inc> -I<src/nvidia/arch/nvalloc/unix/include>
- *       -I<kernel-open/common/inc> -o libjacketreg.so jacket_reg.c -ldl   (build.sh does this)
+ *       -I<kernel-open/common/inc> -o libjacketreg.so jacket_reg.c   (build.sh does this)
  *
  * SPDX-License-Identifier: MIT
  */
 #define _GNU_SOURCE
-#include <dlfcn.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -45,7 +44,9 @@
 #define MPOL_MF_STRICT 1
 #define MPOL_MF_MOVE   2
 
-static int (*real_ioctl)(int, unsigned long, ...);
+/* The kernel's ioctl itself, not the C library's by name: finding that one (dlsym) needs libdl with an older
+ * glibc, which small images do not have (busybox), and their programs then would not start at all. */
+static int real_ioctl(int fd, unsigned long req, void *arg) { return (int)syscall(SYS_ioctl, fd, req, arg); }
 static int window_node = -1, verbose;
 static unsigned long moved_bytes, moves, failures;
 
@@ -79,7 +80,6 @@ static void setup(void)
     const char *n = getenv("JACKET_WINDOW_NODE"), *l = getenv("JACKET_REG_LOG");
     window_node = n ? atoi(n) : 1;
     verbose = l ? atoi(l) : 0;
-    real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
 }
 
 static void to_window(uint64_t addr, uint64_t len, const char *how)

@@ -74,7 +74,7 @@ inroot "$W/build" sh -c "cd $NVSRC && make -s -j$(nproc) modules KERNEL_UNAME=$K
   || { tail -40 /src/make.log; exit 1; }
   gcc -O2 -shared -fPIC -I$NVSRC/src/common/sdk/nvidia/inc -I$NVSRC/src/nvidia/arch/nvalloc/unix/include \
     -I$NVSRC/kernel-open/common/inc \
-    -o /src/libjacketreg.so /src/jacket_reg.c -ldl"
+    -o /src/libjacketreg.so /src/jacket_reg.c"
 D=$R/lib/modules/$KVER/updates/nvidia
 mkdir -p "$D"
 for m in "$W/build$NVSRC"/kernel-open/*.ko; do
