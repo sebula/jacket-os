@@ -1,0 +1,88 @@
+# FEX for the GPU machine: FEX (MIT, github.com/FEX-Emu/FEX) runs x86-64 programs on arm64. Jacket's GPU machine
+# uses it for the programs of x86 container images, inside each such container, whatever the image's own files
+# are: so it is packaged here as one folder with the loader and the libraries it needs itself, and it expects to
+# be at /usr/lib/jacket/fex (where the GPU machine binds it into those containers).
+# Once a week it looks for a new FEX release; when there is one it builds it and publishes it here as a release
+# named fex-<tag>, which the GPU machine fetches when the first x86 program arrives (guest/bin/jacket-x86).
+name: FEX
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fex.yml']
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'FEX release tag (empty: the latest)'
+        required: false
+
+permissions:
+  contents: write   # releases
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Which release
+        id: which
+        run: |
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag=$(gh api repos/FEX-Emu/FEX/releases/latest --jq .tag_name)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "fex-$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "fex-$tag is already published"; echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Tools
+        if: steps.which.outputs.skip != '1'
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q clang lld llvm clang-tools cmake ninja-build pkg-config patchelf zstd gcc-x86-64-linux-gnu
+      - name: Source
+        if: steps.which.outputs.skip != '1'
+        run: git clone -q --depth 1 --branch "${{ steps.which.outputs.tag }}" --recurse-submodules --shallow-submodules https://github.com/FEX-Emu/FEX.git src
+      - name: Build
+        if: steps.which.outputs.skip != '1'
+        run: |
+          CC=clang CXX=clang++ cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_CCACHE=OFF
+          ninja -C build FEX FEXServer
+      - name: Package
+        if: steps.which.outputs.skip != '1'
+        run: |
+          # FEX and its server with their own loader and libraries, found at the folder's fixed place. (RPATH, not
+          # RUNPATH: the server needs some of the libraries only through others.)
+          at=/usr/lib/jacket/fex
+          mkdir fex
+          cp build/Bin/FEX build/Bin/FEXServer fex/
+          ldd build/Bin/FEX build/Bin/FEXServer | awk '/=> \// {print $3}' | sort -u | xargs -I{} cp -L {} fex/
+          cp -L /lib/ld-linux-aarch64.so.1 fex/ld.so
+          for b in FEX FEXServer; do
+            patchelf --set-interpreter $at/ld.so fex/$b
+            patchelf --remove-rpath fex/$b
+            patchelf --force-rpath --set-rpath $at fex/$b
+          done
+          cp src/LICENSE fex/LICENSE
+          echo "${{ steps.which.outputs.tag }}" > fex/VERSION
+          ls -la fex
+      - name: Try it
+        if: steps.which.outputs.skip != '1'
+        run: |
+          # At its place, as in the GPU machine: an x86-64 program must run through it.
+          sudo mkdir -p /usr/lib/jacket && sudo cp -r fex /usr/lib/jacket/fex
+          printf '#include <stdio.h>\nint main(void){puts("x86-64 program ran");return 0;}\n' > hello.c
+          x86_64-linux-gnu-gcc -static -o hello hello.c
+          out=$(/usr/lib/jacket/fex/FEX "$PWD/hello")
+          echo "$out"; [ "$out" = "x86-64 program ran" ]
+      - name: Release
+        if: steps.which.outputs.skip != '1'
+        run: |
+          tag="${{ steps.which.outputs.tag }}"
+          tar -cf - fex | zstd -19 -T0 > fex-linux-arm64.tar.zst
+          sha256sum fex-linux-arm64.tar.zst > fex-linux-arm64.tar.zst.sha256
+          ls -la fex-linux-arm64.tar.zst
+          gh release create "fex-$tag" --repo "$GITHUB_REPOSITORY" --latest=false --title "FEX $tag (arm64 Linux, for Jacket's GPU machine)" \
+            --notes "FEX $tag (MIT, FEX-Emu/FEX), built for arm64 Linux and packaged with the loader and libraries it needs, for use at /usr/lib/jacket/fex inside x86 containers handed over to Jacket's GPU machine." \
+            fex-linux-arm64.tar.zst fex-linux-arm64.tar.zst.sha256

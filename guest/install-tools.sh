@@ -10,6 +10,8 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 V=${1:?version}
 for b in "$HERE"/bin/*; do if [ -f "$b" ]; then install -m 755 "$b" "/usr/local/bin/$(basename "$b")"; fi; done
+# lib/ -> /usr/local/lib/jacket: libraries of Jacket's that do not come with the image (x86_64/libjacketreg.so)
+if [ -d "$HERE/lib" ]; then mkdir -p /usr/local/lib/jacket && cp -R "$HERE/lib/." /usr/local/lib/jacket/; fi
 install -m 755 "$HERE/boot/jacket-guest-boot.sh" /usr/local/sbin/jacket-guest-boot.sh
 install -d /usr/local/lib/jacket
 for v in "$HERE"/boot/vendors/*.sh; do install -m 755 "$v" "/usr/local/lib/jacket/vendor-$(basename "$v")"; done

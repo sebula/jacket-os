@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# jacket-x86: what the GPU machine needs to run the programs of x86 container images on the card.
+#   jacket-x86 status    what is there
+#   jacket-x86 install   fetches what is missing or of another driver version (root; prints what it does)
+#
+# Two things, both under /var/lib/jacket-hand, where Jacket's hand-over service binds them into x86 containers:
+#   fex/             FEX (MIT), which runs x86-64 programs on this machine's processor: jacket-os's build of the
+#                    newest FEX release (its releases named fex-<tag>), checked against its sha256
+#   nvidia-x86_64/   NVIDIA's libraries for x86-64 programs, of the version of the driver in this machine: taken
+#                    from NVIDIA's own driver package for x86-64 (us.download.nvidia.com), the compute libraries
+#                    and nvidia-smi only; and Jacket's memory helper (libjacketreg) for both kinds of program,
+#                    in folders the loaders find through $LIB
+# Jacket's service runs `install` when the first x86 program arrives, and again after the driver changed.
+import fcntl, hashlib, json, os, shutil, struct, subprocess, sys, urllib.request
+
+BASE = "/var/lib/jacket-hand"
+FEX, NVIDIA = f"{BASE}/fex", f"{BASE}/nvidia-x86_64"
+RELEASES = "https://api.github.com/repos/sebula/jacket-os/releases?per_page=100"
+ASSET = "fex-linux-arm64.tar.zst"
+DRIVER = "https://us.download.nvidia.com/XFree86/Linux-x86_64/{v}/NVIDIA-Linux-x86_64-{v}.run"
+WANTED = ("libcuda.", "libcudadebugger.", "libnvidia-ml.", "libnvidia-nvvm", "libnvidia-ptxjitcompiler.",
+          "libnvidia-opencl.", "libnvcuvid.", "libnvidia-encode.", "libnvidia-cfg.")
+HELPER_X86 = "/usr/local/lib/jacket/x86_64/libjacketreg.so"   # comes with Jacket's tools
+HELPER = "/usr/local/lib/libjacketreg.so"
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def die(msg):
+    say(msg)
+    sys.exit(1)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def driver():
+    return read("/sys/module/nvidia/version")
+
+
+def fetch(url, to, what):
+    """Downloads url to the file `to`, saying how far it is now and then; returns the sha256."""
+    with urllib.request.urlopen(url, timeout=120) as r, open(to, "wb") as f:
+        total, done, shown, h = int(r.headers.get("Content-Length") or 0), 0, -1, hashlib.sha256()
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+            h.update(b)
+            done += len(b)
+            if total and done * 4 // total != shown:
+                shown = done * 4 // total
+                say(f"{what}: {done >> 20} of {total >> 20} MB")
+    return h.hexdigest()
+
+
+def soname(path):
+    """The library's own name (DT_SONAME), read from the file: 64-bit, little endian."""
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:6] != b"\x7fELF\x02\x01":
+        return None
+    shoff, = struct.unpack_from("<Q", d, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", d, 0x3A)
+    for i in range(shnum):
+        kind, = struct.unpack_from("<I", d, shoff + i * shentsize + 4)
+        if kind != 6:   # the dynamic section
+            continue
+        off, size = struct.unpack_from("<QQ", d, shoff + i * shentsize + 0x18)
+        link, = struct.unpack_from("<I", d, shoff + i * shentsize + 0x28)
+        names, = struct.unpack_from("<Q", d, shoff + link * shentsize + 0x18)
+        for at in range(off, off + size, 16):
+            tag, val = struct.unpack_from("<qQ", d, at)
+            if tag == 14:
+                return d[names + val:d.index(b"\0", names + val)].decode()
+    return None
+
+
+def install_fex():
+    with urllib.request.urlopen(RELEASES, timeout=60) as r:
+        builds = [x for x in json.load(r) if x["tag_name"].startswith("fex-")]
+    if not builds:
+        die("there is no build of FEX for the GPU machine yet")
+    urls = {a["name"]: a["browser_download_url"] for a in builds[0]["assets"]}
+    if ASSET not in urls or ASSET + ".sha256" not in urls:
+        die(f"{builds[0]['tag_name']} has no {ASSET}")
+    with urllib.request.urlopen(urls[ASSET + ".sha256"], timeout=60) as r:
+        want = r.read().decode().split()[0]
+    tmp = f"{BASE}/fex.tar.zst"
+    try:
+        if fetch(urls[ASSET], tmp, "the x86 translator (FEX)") != want:
+            die("the download of FEX does not match its checksum")
+        new = f"{BASE}/fex.new"
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(new)
+        subprocess.run(f"zstd -dc '{tmp}' | tar -x -C '{new}' --strip-components=1", shell=True, check=True)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    shutil.rmtree(FEX, ignore_errors=True)
+    os.rename(new, FEX)
+
+
+def install_nvidia(v):
+    if not os.path.exists(HELPER_X86):
+        die("Jacket's memory helper for x86 programs is not in this machine (update Jacket)")
+    run, out, new = f"/var/tmp/nvidia-x86_64-{v}.run", f"/var/tmp/nvidia-x86_64-{v}", f"{NVIDIA}.new"
+    try:
+        fetch(DRIVER.format(v=v), run, f"NVIDIA's libraries for x86 programs ({v})")
+        shutil.rmtree(out, ignore_errors=True)
+        subprocess.run(["sh", run, "-x", "--target", out], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(new)
+        for name in sorted(os.listdir(out)):
+            if name.startswith(WANTED) and ".so" in name and os.path.isfile(f"{out}/{name}"):
+                shutil.copy2(f"{out}/{name}", f"{new}/{name}")
+                own = soname(f"{new}/{name}")
+                if own and own != name and not os.path.lexists(f"{new}/{own}"):
+                    os.symlink(name, f"{new}/{own}")
+        shutil.copy2(f"{out}/nvidia-smi", f"{new}/nvidia-smi")
+        os.chmod(f"{new}/nvidia-smi", 0o755)
+        # The memory helper where each loader's $LIB leads: an x86 program's (by its distribution), and FEX's own
+        # (this machine's Debian loader), which reads the same LD_PRELOAD.
+        for folder, helper in (("lib/x86_64-linux-gnu", HELPER_X86), ("lib64", HELPER_X86), ("lib", HELPER_X86),
+                               ("lib/aarch64-linux-gnu", HELPER)):
+            os.makedirs(f"{new}/{folder}", exist_ok=True)
+            shutil.copy2(helper, f"{new}/{folder}/libjacketreg.so")
+        with open(f"{new}/VERSION", "w") as f:
+            f.write(v + "\n")
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+        if os.path.exists(run):
+            os.unlink(run)
+    shutil.rmtree(NVIDIA, ignore_errors=True)
+    os.rename(new, NVIDIA)
+
+
+def main(a):
+    v = driver()
+    have_fex, have_nvidia = read(f"{FEX}/VERSION"), read(f"{NVIDIA}/VERSION")
+    if a == ["status"]:
+        say(f"fex {have_fex or 'none'}")
+        say(f"nvidia-x86_64 {have_nvidia or 'none'} (driver {v or 'not loaded'})")
+        return 0 if have_fex and have_nvidia == v and v else 1
+    if a != ["install"]:
+        die("usage: jacket-x86 status|install")
+    if os.geteuid() != 0:
+        die("jacket-x86 install: root only")
+    if not v:
+        die("NVIDIA's driver is not loaded in the GPU machine")
+    os.makedirs(BASE, exist_ok=True)
+    with open(f"{BASE}/x86.lock", "w") as lock:   # one at a time; a second caller finds it done
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.exists(f"{FEX}/FEX"):
+            install_fex()
+        if read(f"{NVIDIA}/VERSION") != v:
+            install_nvidia(v)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f"x86 support could not be fetched: {e}")
