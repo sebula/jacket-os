@@ -4,6 +4,8 @@
 # version differs). Takes effect at once, except the vendor boot scripts and the services, at the next start.
 #   bin/ -> /usr/local/bin   boot/ -> jacket-gpu.service, jacket-guest-boot.sh, vendors/   user.sh -> jacket-user
 #   jacket-seed -> /usr/local/sbin
+#   units/*.service -> /etc/systemd/system, enabled and (re)started: more services of Jacket's (their programs in bin/)
+#   packages -> Debian packages those need, one a line, installed when missing (the machine's network, once)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 V=${1:?version}
@@ -17,5 +19,20 @@ if ! cmp -s "$HERE/boot/jacket-gpu.service" /etc/systemd/system/jacket-gpu.servi
   install -m 644 "$HERE/boot/jacket-gpu.service" /etc/systemd/system/jacket-gpu.service
   systemctl daemon-reload
 fi
+if [ -f "$HERE/packages" ]; then
+  MISSING=$(grep -v '^#' "$HERE/packages" | while read -r p; do
+    [ -z "$p" ] || dpkg -s "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done)
+  if [ -n "$MISSING" ]; then
+    echo "installing $MISSING"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $MISSING
+  fi
+fi
+for u in "$HERE"/units/*.service; do
+  [ -f "$u" ] || continue
+  install -m 644 "$u" "/etc/systemd/system/$(basename "$u")"
+  systemctl daemon-reload
+  systemctl enable -q "$(basename "$u")"
+  systemctl restart "$(basename "$u")"
+done
 mkdir -p /var/lib/jacket && echo "$V" > /var/lib/jacket/tools-version
 echo "Jacket's tools $V installed"
