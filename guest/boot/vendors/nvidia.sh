@@ -1,9 +1,12 @@
 #!/bin/sh
 # vendors/nvidia.sh start|stop: NVIDIA's driver in the guest, run by jacket-guest-boot.sh for an NVIDIA
 # card (jacket-gpu.service).
-#   start: if the forwarded card is there, load nvidia.ko (NVreg_EnableMSI=0 jacket_window_node=1) and
-#          nvidia-uvm.ko, and make the /dev/nvidia* nodes. Does nothing when the card is absent or the
-#          driver already loaded.
+#   start: if the forwarded card is there, load nvidia.ko (NVreg_EnableMSI=0 jacket_window_node=1, and the sleep
+#          options below) and nvidia-uvm.ko, and make the /dev/nvidia* nodes. Does nothing when the card is absent
+#          or the driver already loaded.
+# Sleep: the Mac's sleep cuts the card off, so Jacket suspends the driver first (jacket-sleep): its suspend file
+# (/proc/driver/nvidia/suspend, which needs NVreg_UseKernelSuspendNotifiers=0), with what is on the card saved to
+# /var/tmp and put back on resume (NVreg_PreserveVideoMemoryAllocations=1), so programs using the card go on.
 #   stop:  unload nvidia-uvm and nvidia, which shuts the card's GSP down cleanly; a guest stopped with the
 #          driver loaded leaves GSP running, and the card then needs a reset before the next boot.
 #   install <NVIDIA-Linux-aarch64-VERSION.run>: NVIDIA's driver software (libraries, nvidia-smi, GSP firmware)
@@ -26,8 +29,9 @@ load() {
 case "$1" in
 start)
   if grep -q '^nvidia ' /proc/modules; then log "nvidia already loaded"; else
-    log "loading nvidia NVreg_EnableMSI=0 jacket_window_node=1 $NV_EXTRA"
-    load nvidia NVreg_EnableMSI=0 jacket_window_node=1 $NV_EXTRA || { log "nvidia failed to load"; exit 1; }
+    SLEEP="NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp"
+    log "loading nvidia NVreg_EnableMSI=0 jacket_window_node=1 $SLEEP $NV_EXTRA"
+    load nvidia NVreg_EnableMSI=0 jacket_window_node=1 $SLEEP $NV_EXTRA || { log "nvidia failed to load"; exit 1; }
   fi
   # uvm_jacket_window_node: UVM's own CPU pages (managed memory) on the card-visible node too.
   grep -q '^nvidia_uvm ' /proc/modules ||

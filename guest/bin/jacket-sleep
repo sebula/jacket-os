@@ -1,0 +1,12 @@
+#!/bin/sh
+# jacket-sleep suspend|resume: the Mac is about to sleep / has woken. Jacket's app (its serve process) runs it before
+# it freezes the GPU machine for the Mac's sleep and after the card answers again on wake.
+#   suspend: NVIDIA's driver saves what is on the card (to /var/tmp) and stops using it; programs using the card wait.
+#   resume:  the driver sets the card up again and puts its memory back; the programs go on.
+# Nothing to do without NVIDIA's driver loaded. Needs the driver's suspend file (vendors/nvidia.sh loads it so).
+set -e
+case "$1" in suspend|resume) ;; *) echo "usage: jacket-sleep suspend|resume" >&2; exit 2 ;; esac
+F=/proc/driver/nvidia/suspend
+grep -q '^nvidia ' /proc/modules || exit 0
+[ -e "$F" ] || { echo "jacket-sleep: $F missing (the driver was loaded without NVreg_UseKernelSuspendNotifiers=0)" >&2; exit 1; }
+echo "$1" > "$F"
