@@ -14,7 +14,8 @@
 # While downloading it prints "progress <bytes done> <bytes in all>" lines (for Jacket's progress bars), and
 # "waiting" when it waits for another install to finish.
 #
-# A project picks its toolkit in .jacket (cuda = "x.y"); jacket-run sets CUDA_HOME, PATH and LD_LIBRARY_PATH for it.
+# A program uses a toolkit by its folder (/usr/local/cuda-x.y); JACKET_CUDA=x.y makes jacket-run set CUDA_HOME, PATH
+# and LD_LIBRARY_PATH for it.
 # What each toolkit holds is recorded in /usr/local/cuda-<x.y>/jacket.json (jacket-inventory reads it).
 import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
 
