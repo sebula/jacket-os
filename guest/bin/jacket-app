@@ -236,7 +236,7 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
             "noNewPrivileges": False,
         },
         "root": {"path": "root", "readonly": False},
-        "hostname": f"jacket-{app_id}",
+        "hostname": os.uname().nodename,          # this machine's: its /etc/hosts knows it (sudo asks)
         "mounts": mounts,
         "linux": {
             # This machine's network (no network space of its own): its ports are forwarded to the Mac by Jacket.

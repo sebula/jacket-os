@@ -13,7 +13,16 @@ for b in "$HERE"/bin/*; do if [ -f "$b" ]; then install -m 755 "$b" "/usr/local/
 # What earlier tools put here and these do not have: llama.cpp, an app plugin now (jacket-app), and its service tool.
 rm -f /usr/local/bin/jacket-service; rm -rf /usr/local/llama.cpp
 # lib/ -> /usr/local/lib/jacket: libraries of Jacket's that do not come with the image (x86_64/libjacketreg.so)
-if [ -d "$HERE/lib" ]; then mkdir -p /usr/local/lib/jacket && cp -R "$HERE/lib/." /usr/local/lib/jacket/; fi
+# Each file only when it changed, and as a new file renamed over the old: never written into in place. Running
+# programs have these libraries loaded (libjacketreg.so in every program on the card, apps' and Docker's); one written
+# over under them crashes them (Unsloth's server did, at each update, 2026-12-02). A renamed-over file stays theirs.
+if [ -d "$HERE/lib" ]; then
+  (cd "$HERE/lib" && find . -type d) | while read -r d; do mkdir -p "/usr/local/lib/jacket/$d"; done
+  (cd "$HERE/lib" && find . -type f) | while read -r f; do
+    cmp -s "$HERE/lib/$f" "/usr/local/lib/jacket/$f" && continue
+    cp -p "$HERE/lib/$f" "/usr/local/lib/jacket/$f.new.$$" && mv -f "/usr/local/lib/jacket/$f.new.$$" "/usr/local/lib/jacket/$f"
+  done
+fi
 install -m 755 "$HERE/boot/jacket-guest-boot.sh" /usr/local/sbin/jacket-guest-boot.sh
 install -d /usr/local/lib/jacket
 for v in "$HERE"/boot/vendors/*.sh; do install -m 755 "$v" "/usr/local/lib/jacket/vendor-$(basename "$v")"; done
