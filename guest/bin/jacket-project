@@ -172,6 +172,22 @@ def enter(folder, cmd, as_root=False):
     user = twin()
     home = f"/Users/{user.pw_name}"
     libs = nvidia_libs()
+    # The caller's environment (an editor's PYTHONPATH, a debugger's settings, CUDA_VISIBLE_DEVICES, ...), but
+    # nothing that points into the Mac's own system or session.
+    caller = {}
+    if (path := os.environ.get("JACKET_ENV_FILE")) and path.startswith(f"/home/{user.pw_name}/.jacket-env/env-"):
+        try:
+            caller = json.load(open(path))
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    drop = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_", "MAIL",
+            "JACKET_ENV_FILE", "JACKET_CWD", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID")
+    caller = {k: v for k, v in caller.items() if k not in drop
+              and not k.startswith(("LD_", "DYLD_", "SUDO_", "XPC_", "__CF", "SSH_", "Apple_", "SECURITYSESSION"))}
+    # (read here: after the chroot below, the home folder is the container's)
     # A mount namespace of this command's own: what is mounted for it goes when it ends.
     os.unshare(os.CLONE_NEWNS)
     sh("mount", "--make-rprivate", "/")
@@ -221,6 +237,7 @@ def enter(folder, cmd, as_root=False):
     for k in ("COLUMNS", "LINES", "COLORTERM"):
         if k in os.environ:
             env[k] = os.environ[k]
+    env = {**caller, **env}
     if not cmd:
         cmd = ["/bin/bash", "-l"] if os.path.exists("/bin/bash") else ["/bin/sh", "-l"]
     if not as_root:
@@ -344,7 +361,15 @@ def remove(folder, quiet=False):
 
 def main(a):
     if os.geteuid() != 0:
-        os.execvp("sudo", ["sudo", "-n", "--preserve-env=TERM,COLUMNS,LINES,COLORTERM,JACKET_CWD", sys.executable, __file__] + a)
+        # sudo drops the environment; the caller's goes along in a file only its user (and root) can read.
+        envs = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".jacket-env")     # a /tmp of its own may not be root's
+        os.makedirs(envs, mode=0o700, exist_ok=True)
+        fd, path = tempfile.mkstemp(prefix="env-", dir=envs)
+        with os.fdopen(fd, "w") as f:
+            json.dump(dict(os.environ), f)
+        os.environ["JACKET_ENV_FILE"] = path
+        os.execvp("sudo", ["sudo", "-n", "--preserve-env=TERM,COLUMNS,LINES,COLORTERM,JACKET_CWD,JACKET_ENV_FILE",
+                           sys.executable, __file__] + a)
     if not a:
         die("usage: jacket-project init|enter|reset|remove|list", 2)
     cmd, rest = a[0], a[1:]
@@ -382,7 +407,9 @@ def main(a):
         names = set()
         for d in (f"/home/{user.pw_name}/.local/bin", "/usr/local/bin"):
             try:
-                names |= {n for n in os.listdir(root + d) if os.access(f"{root}{d}/{n}", os.X_OK)}
+                # A link counts as it is: its target is a path inside the container, not here.
+                names |= {n for n in os.listdir(root + d)
+                          if os.path.islink(f"{root}{d}/{n}") or os.access(f"{root}{d}/{n}", os.X_OK)}
             except OSError:
                 pass
         for n in ("python", "python3", "pip", "pip3", "nvcc", "nvidia-smi", "cmake", "ninja"):
