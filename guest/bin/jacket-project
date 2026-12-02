@@ -9,6 +9,8 @@
 #   jacket-project remove <dir>                                   the container deleted
 #   jacket-project list                                           the projects' containers, as JSON
 #   jacket-project tools <dir>                                    the commands installed in it (for the Mac's shims)
+#   jacket-project storage                                        what the machine's disk holds, as JSON (Jacket's app)
+#   jacket-project trim                                           unused blocks given back to the Mac's disk
 #
 # Pythons: uv in a container keeps them under /Volumes/Jacket/opt/jacket/projects/<id>/python, which inside the
 # container is the real folder and in this machine (so on the Mac, through the Jacket disk) a copy of its layout
@@ -285,6 +287,24 @@ def stand_ins(pid):
                     os.chmod(dst, 0o755)
 
 
+def size(*paths):
+    """Bytes on disk under the paths (du: what they take, not what they say)."""
+    have = [p for p in paths if os.path.exists(p)]
+    if not have:
+        return 0
+    r = subprocess.run(["du", "-s", "-B1", "-x", "-c", *have], capture_output=True, text=True)
+    last = r.stdout.strip().splitlines()[-1:] or ["0"]
+    return int(last[0].split()[0])
+
+
+def pythons(pid):
+    try:
+        return sorted({m.group(1) for n in os.listdir(f"{ROOT}/{pid}/python")
+                       if (m := re.match(r"cpython-(\d+\.\d+)\.\d+", n))})
+    except OSError:
+        return []
+
+
 def find(folder):
     """The project a folder is in: the nearest folder above it with a container."""
     f = os.path.realpath(folder)
@@ -377,7 +397,8 @@ def main(a):
         out = []
         for pid in sorted(os.listdir(ROOT)) if os.path.isdir(ROOT) else []:
             if s := state(pid):
-                out.append({"id": pid, **s})
+                out.append({"id": pid, **s, "bytes": size(f"{ROOT}/{pid}/upper", f"{ROOT}/{pid}/python"),
+                            "pythons": pythons(pid), "missing": not os.path.isdir(s["folder"])})
         print(json.dumps(out))
     elif cmd == "init" and rest:
         base = "ubuntu-24.04"
@@ -416,6 +437,16 @@ def main(a):
             if any(os.path.exists(f"{root}{d}/{n}") for d in ("/usr/bin", "/usr/local/cuda/bin")) or n in ("nvcc", "nvidia-smi"):
                 names.add(n)
         print("\n".join(sorted(names)))
+    elif cmd == "storage":
+        st = os.statvfs("/")
+        cuda = {n[5:]: size(f"/usr/local/{n}") for n in sorted(os.listdir("/usr/local")) if re.fullmatch(r"cuda-\d+\.\d+", n)}
+        apps = {n: size(f"/var/lib/jacket-apps/{n}") for n in sorted(os.listdir("/var/lib/jacket-apps"))} \
+            if os.path.isdir("/var/lib/jacket-apps") else {}
+        print(json.dumps({"used": (st.f_blocks - st.f_bfree) * st.f_frsize, "size": st.f_blocks * st.f_frsize,
+                          "cuda": cuda, "apps": apps, "projects": size(ROOT)}))
+    elif cmd == "trim":
+        r = subprocess.run(["fstrim", "-v", "/"], capture_output=True, text=True)
+        print((r.stdout or r.stderr).strip())
     elif cmd == "reset" and rest:
         pid = find(rest[0])
         if not pid:
