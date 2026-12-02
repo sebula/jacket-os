@@ -1,0 +1,406 @@
+#!/usr/bin/python3
+# jacket-project: a container of its own for each of the user's projects, in which the project's commands run on the
+# GPU. Run as root (sudo) by the Mac user's twin, from a program started on the Mac through the Jacket disk, so a
+# command keeps that program's terminal, folder and network (its servers answer at the Mac's localhost).
+#
+#   jacket-project init <dir> [--base ubuntu-24.04|debian-13]   make the project's container (once; again: nothing)
+#   jacket-project enter <dir> [--root] [--] [command...]        run a command in it, as the user (default: a shell)
+#   jacket-project reset <dir>                                    the container made anew (the project's files stay)
+#   jacket-project remove <dir>                                   the container deleted
+#   jacket-project list                                           the projects' containers, as JSON
+#   jacket-project tools <dir>                                    the commands installed in it (for the Mac's shims)
+#
+# Pythons: uv in a container keeps them under /Volumes/Jacket/opt/jacket/projects/<id>/python, which inside the
+# container is the real folder and in this machine (so on the Mac, through the Jacket disk) a copy of its layout
+# made of small programs that enter the container and run the real one. So a project's .venv, whose python links
+# there, works from the Mac too (shells, editors): every program in it runs in the project's container.
+#
+# A container's root: its base (Ubuntu's minimal base, fetched once and checked against Ubuntu's SHA256SUMS; or this
+# machine's own system), read-only, under a layer of the project's own (overlay), in /var/lib/jacket-projects/<id>,
+# mounted once. Each command is a mount namespace of its own made from it: the machine's /dev, /proc and /sys, the
+# Mac user's home at its path, NVIDIA's driver libraries and nvidia-smi as this machine has them, Jacket's memory
+# helper, and the machine's CUDA toolkits read-only. The user is the Mac user's twin, who may use sudo in it.
+# This machine's own Python runs this, by its path: a PATH from the Mac can name a project's .venv first, whose
+# python is a stand-in that runs this again.
+import hashlib, json, os, pwd, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request
+
+ROOT = "/var/lib/jacket-projects"
+BASES = f"{ROOT}/bases"
+UBUNTU = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
+LIBS = "/usr/lib/aarch64-linux-gnu"
+NV_INSIDE = "/usr/lib/jacket-nvidia"
+PY_PATH = "/Volumes/Jacket/opt/jacket/projects/{pid}/python"     # the project's Pythons, the same path on both sides
+STAND_INS = "/opt/jacket/projects"                                  # this machine's side of it
+HELPERS = ["/usr/local/lib/jacket/aarch64/libjacketreg.so", "/usr/local/lib/libjacketreg.so"]
+
+
+def say(*a):
+    print("jacket:", *a, file=sys.stderr, flush=True)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def sh(*cmd, check=True, **kw):
+    r = subprocess.run(cmd, **kw)
+    if check and r.returncode:
+        die(f"{cmd[0]} failed ({r.returncode})")
+    return r
+
+
+def twin():
+    uid = int(os.environ.get("SUDO_UID", os.getuid()))
+    return pwd.getpwuid(uid)
+
+
+def project_id(folder):
+    folder = os.path.realpath(folder)
+    name = re.sub(r"[^a-z0-9]+", "-", os.path.basename(folder).lower()).strip("-")[:24] or "project"
+    return f"{name}-{hashlib.sha256(folder.encode()).hexdigest()[:8]}"
+
+
+def mounted(path):
+    return subprocess.run(["mountpoint", "-q", path]).returncode == 0
+
+
+def state(pid):
+    try:
+        return json.load(open(f"{ROOT}/{pid}/project.json"))
+    except OSError:
+        return None
+
+
+# Bases
+
+def ubuntu_base():
+    """Ubuntu 24.04's minimal base for arm64, unpacked once; its newest point release."""
+    sums = urllib.request.urlopen(UBUNTU + "SHA256SUMS", timeout=60).read().decode()
+    found = sorted(re.findall(r"([0-9a-f]{64}) \*?(ubuntu-base-24\.04(?:\.\d+)?-base-arm64\.tar\.gz)", sums),
+                   key=lambda x: [int(n) for n in re.findall(r"\d+", x[1])])
+    if not found:
+        die("Ubuntu's base for arm64 is not listed")
+    digest, name = found[-1]
+    dest = f"{BASES}/ubuntu-24.04"
+    if os.path.isfile(f"{dest}/.jacket-base") and open(f"{dest}/.jacket-base").read().strip() == name:
+        return dest
+    say(f"fetching {name}")
+    with tempfile.TemporaryDirectory(dir=BASES) as tmp:
+        path = f"{tmp}/{name}"
+        h = hashlib.sha256()
+        with urllib.request.urlopen(UBUNTU + name, timeout=120) as r, open(path, "wb") as f:
+            while chunk := r.read(1 << 20):
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != digest:
+            die(f"{name}: not the file Ubuntu lists (sha256)")
+        root = f"{tmp}/root"
+        os.makedirs(root)
+        with tarfile.open(path) as t:
+            t.extractall(root, filter="fully_trusted")
+        open(f"{root}/.jacket-base", "w").write(name + "\n")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(root, dest)
+    return dest
+
+
+def base_dir(base):
+    os.makedirs(BASES, exist_ok=True)
+    if base == "ubuntu-24.04":
+        return ubuntu_base()
+    if base == "debian-13":
+        return "/"
+    die(f"unknown base {base} (ubuntu-24.04, debian-13)")
+
+
+# The container's root
+
+def mount_root(pid):
+    s = state(pid)
+    d = f"{ROOT}/{pid}"
+    root = f"{d}/root"
+    if mounted(root):
+        return root
+    lower = base_dir(s["base"]) if s["base"] != "debian-13" else "/"
+    for x in ("upper", "work", "root"):
+        os.makedirs(f"{d}/{x}", exist_ok=True)
+    sh("mount", "-t", "overlay", "overlay", "-o", f"lowerdir={lower},upperdir={d}/upper,workdir={d}/work", root)
+    return root
+
+
+def nvidia_libs():
+    """NVIDIA's driver libraries as this machine has them, and Jacket's memory helper, in one folder."""
+    out = f"{ROOT}/nvidia"
+    have = sorted(n for n in os.listdir(LIBS) if n.startswith("libcuda.so") or (n.startswith("libnvidia") and ".so" in n))
+    stamp = "\n".join(have)
+    if os.path.isfile(f"{out}/.list") and open(f"{out}/.list").read() == stamp:
+        return out
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    for n in have:
+        src = f"{LIBS}/{n}"
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), f"{out}/{n}")
+        else:
+            shutil.copy2(src, f"{out}/{n}")
+    helper = next((h for h in HELPERS if os.path.exists(h)), None)
+    if helper:
+        shutil.copy2(helper, f"{out}/libjacketreg.so")
+    open(f"{out}/.list", "w").write(stamp)
+    return out
+
+
+def bind(src, dst, ro=False, rec=False, file=False):
+    if file:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not os.path.exists(dst):
+            open(dst, "a").close()
+    else:
+        os.makedirs(dst, exist_ok=True)
+    sh("mount", "--rbind" if rec else "--bind", src, dst)
+    if ro:
+        sh("mount", "-o", "remount,bind,ro", dst, check=False)
+
+
+def enter(folder, cmd, as_root=False):
+    folder = os.path.realpath(folder)
+    pid = find(folder)
+    if not pid:
+        die(f"{folder} is not a Jacket project (jacket init makes one)")
+    root = mount_root(pid)
+    user = twin()
+    home = f"/Users/{user.pw_name}"
+    libs = nvidia_libs()
+    # A mount namespace of this command's own: what is mounted for it goes when it ends.
+    os.unshare(os.CLONE_NEWNS)
+    sh("mount", "--make-rprivate", "/")
+    bind("/dev", f"{root}/dev", rec=True)
+    bind("/proc", f"{root}/proc", rec=True)
+    bind("/sys", f"{root}/sys", rec=True, ro=True)
+    os.makedirs(f"{root}/tmp", exist_ok=True)
+    os.chmod(f"{root}/tmp", 0o1777)
+    bind(home, f"{root}{home}", rec=True)
+    bind(libs, f"{root}{NV_INSIDE}", ro=True)
+    for tool in ("nvidia-smi", "nvidia-debugdump"):
+        if os.path.exists(f"/usr/bin/{tool}"):
+            bind(f"/usr/bin/{tool}", f"{root}/usr/bin/{tool}", ro=True, file=True)
+    for name in os.listdir("/usr/local"):
+        if re.fullmatch(r"cuda-\d+\.\d+", name):
+            bind(f"/usr/local/{name}", f"{root}/usr/local/{name}", ro=True)
+    if os.path.islink("/usr/local/cuda"):
+        target = os.readlink("/usr/local/cuda")
+        link = f"{root}/usr/local/cuda"
+        if os.path.islink(link) or not os.path.exists(link):
+            if os.path.islink(link):
+                os.remove(link)
+            os.symlink(target, link)
+    bind(os.path.realpath("/etc/resolv.conf"), f"{root}/etc/resolv.conf", ro=True, file=True)
+    # The project's Pythons (its .venv links to them): the real ones in here.
+    py = f"{ROOT}/{pid}/python"
+    os.makedirs(py, exist_ok=True)
+    os.chown(py, user.pw_uid, user.pw_gid)
+    bind(py, f"{root}{PY_PATH.format(pid=pid)}")
+    stand_ins(pid)
+    cwd = os.environ.get("JACKET_CWD") or os.getcwd()
+    os.chroot(root)
+    os.chdir(cwd if os.path.isdir(cwd) else (folder if os.path.isdir(folder) else "/"))
+    env = {
+        # Never the Mac home's own bin folders: they hold Mac programs.
+        "PATH": f"/home/{user.pw_name}/.local/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": f"/home/{user.pw_name}" if not as_root else "/root",
+        "USER": user.pw_name if not as_root else "root", "LOGNAME": user.pw_name if not as_root else "root",
+        "LANG": "C.UTF-8", "TERM": os.environ.get("TERM", "xterm-256color"),
+        "XDG_CACHE_HOME": f"{home}/.cache",
+        "UV_PYTHON_INSTALL_DIR": PY_PATH.format(pid=pid), "UV_PYTHON_PREFERENCE": "only-managed",
+        "LD_LIBRARY_PATH": NV_INSIDE, "JACKET_PROJECT": folder,
+    }
+    if os.path.exists(f"{NV_INSIDE}/libjacketreg.so"):
+        env["LD_PRELOAD"] = f"{NV_INSIDE}/libjacketreg.so"
+        env["JACKET_WINDOW_NODE"] = "1"
+    for k in ("COLUMNS", "LINES", "COLORTERM"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    if not cmd:
+        cmd = ["/bin/bash", "-l"] if os.path.exists("/bin/bash") else ["/bin/sh", "-l"]
+    if not as_root:
+        os.setgroups([user.pw_gid] + [g for g in (27,) if g != user.pw_gid])     # 27: sudo
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except FileNotFoundError:
+        print(f"jacket: {cmd[0]}: not installed in this project (jacket shell, then install it)", file=sys.stderr)
+        sys.exit(127)
+
+
+def stand_ins(pid):
+    """This machine's side of a project's Python folder: its layout, with each program a small one that runs the real
+    one in the project's container (at the folder the Mac program was started in)."""
+    real, mine = f"{ROOT}/{pid}/python", f"{STAND_INS}/{pid}/python"
+    os.makedirs(mine, exist_ok=True)
+    if not os.path.isdir(real):
+        return
+    for d, dirs, files in os.walk(real):
+        rel = os.path.relpath(d, real)
+        if rel != "." and rel.split(os.sep)[0].startswith("."):
+            continue
+        for name in dirs + files:
+            src, dst = os.path.join(d, name), os.path.join(mine, rel, name)
+            if os.path.islink(src):
+                if not os.path.islink(dst) or os.readlink(dst) != os.readlink(src):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    if os.path.lexists(dst):
+                        os.remove(dst)
+                    os.symlink(os.readlink(src), dst)
+            elif os.path.isdir(src):
+                os.makedirs(dst, exist_ok=True)
+            elif os.path.basename(d) == "bin" and os.access(src, os.X_OK):
+                # "$0": the path it was started by (a .venv's bin/python), so the real one, started by that path in the
+                # container, finds its environment as it would anywhere; else the real one's own path.
+                inside = PY_PATH.format(pid=pid) + "/" + os.path.relpath(src, real)
+                text = (f'#!/bin/sh\ncase "$0" in /Users/*) p="$0";; *) p={inside};; esac\n'
+                        f'JACKET_CWD="$PWD" exec /usr/bin/python3 /usr/local/bin/jacket-project enter-id {pid} -- "$p" "$@"\n')
+                if not os.path.isfile(dst) or open(dst).read() != text:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with open(dst, "w") as f:
+                        f.write(text)
+                    os.chmod(dst, 0o755)
+
+
+def find(folder):
+    """The project a folder is in: the nearest folder above it with a container."""
+    f = os.path.realpath(folder)
+    while True:
+        pid = project_id(f)
+        if state(pid):
+            return pid
+        if f == "/":
+            return None
+        f = os.path.dirname(f)
+
+
+# Making a project's container
+
+SETUP = r"""
+set -e
+export DEBIAN_FRONTEND=noninteractive
+if command -v apt-get >/dev/null; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends sudo ca-certificates curl git build-essential less nano >/dev/null
+fi
+getent group {gid} >/dev/null || groupadd -g {gid} {group}
+id -u {user} >/dev/null 2>&1 || useradd -m -u {uid} -g {gid} -s /bin/bash {user}
+usermod -aG sudo {user} 2>/dev/null || true
+echo '{user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/jacket && chmod 440 /etc/sudoers.d/jacket
+echo 'jacket' > /etc/hostname
+# uv (Astral's), for Python versions and environments
+if ! command -v uv >/dev/null; then
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null
+fi
+cat > /etc/profile.d/jacket.sh <<'EOF'
+export PS1='\[\e[38;5;179m\]⚡gpu\[\e[0m\] \w \$ '
+EOF
+"""
+
+
+def init(folder, base):
+    folder = os.path.realpath(folder)
+    pid = project_id(folder)
+    d = f"{ROOT}/{pid}"
+    if state(pid):
+        print(json.dumps({"id": pid, "existing": True, **state(pid)}))
+        return
+    os.makedirs(d, exist_ok=True)
+    json.dump({"folder": folder, "base": base}, open(f"{d}/project.json", "w"))
+    try:
+        mount_root(pid)
+        user = twin()
+        grp = subprocess.run(["getent", "group", str(user.pw_gid)], capture_output=True, text=True).stdout.split(":")[0] or "staff"
+        script = SETUP.format(uid=user.pw_uid, gid=user.pw_gid, user=user.pw_name, group=grp)
+        say(f"making the container for {folder} ({base})")
+        r = subprocess.run([sys.executable, __file__, "enter", folder, "--root", "--", "/bin/sh", "-c", script])
+        if r.returncode:
+            raise RuntimeError(f"setting up failed ({r.returncode})")
+    except Exception as e:
+        remove(folder, quiet=True)
+        die(str(e))
+    print(json.dumps({"id": pid, "folder": folder, "base": base}))
+
+
+def remove(folder, quiet=False):
+    pid = project_id(os.path.realpath(folder)) if state(project_id(os.path.realpath(folder))) else find(folder)
+    if not pid:
+        if not quiet:
+            die("not a Jacket project")
+        return
+    d = f"{ROOT}/{pid}"
+    if mounted(f"{d}/root"):
+        sh("umount", "-l", f"{d}/root", check=False)
+    shutil.rmtree(d, ignore_errors=True)
+    if not quiet:
+        say(f"removed the container of {folder}")
+
+
+def main(a):
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", "-n", "--preserve-env=TERM,COLUMNS,LINES,COLORTERM,JACKET_CWD", sys.executable, __file__] + a)
+    if not a:
+        die("usage: jacket-project init|enter|reset|remove|list", 2)
+    cmd, rest = a[0], a[1:]
+    if cmd == "list":
+        out = []
+        for pid in sorted(os.listdir(ROOT)) if os.path.isdir(ROOT) else []:
+            if s := state(pid):
+                out.append({"id": pid, **s})
+        print(json.dumps(out))
+    elif cmd == "init" and rest:
+        base = "ubuntu-24.04"
+        if "--base" in rest:
+            base = rest[rest.index("--base") + 1]
+        init(rest[0], base)
+    elif cmd == "enter" and rest:
+        folder, rest = rest[0], rest[1:]
+        as_root = "--root" in rest[:1]
+        if as_root:
+            rest = rest[1:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        enter(folder, rest, as_root)
+    elif cmd == "enter-id" and rest:
+        s = state(rest[0]) or die("no such project")
+        rest = rest[1:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        enter(s["folder"], rest)
+    elif cmd == "tools" and rest:
+        pid = find(rest[0])
+        if not pid:
+            die("not a Jacket project")
+        root = mount_root(pid)
+        user = twin()
+        names = set()
+        for d in (f"/home/{user.pw_name}/.local/bin", "/usr/local/bin"):
+            try:
+                names |= {n for n in os.listdir(root + d) if os.access(f"{root}{d}/{n}", os.X_OK)}
+            except OSError:
+                pass
+        for n in ("python", "python3", "pip", "pip3", "nvcc", "nvidia-smi", "cmake", "ninja"):
+            if any(os.path.exists(f"{root}{d}/{n}") for d in ("/usr/bin", "/usr/local/cuda/bin")) or n in ("nvcc", "nvidia-smi"):
+                names.add(n)
+        print("\n".join(sorted(names)))
+    elif cmd == "reset" and rest:
+        pid = find(rest[0])
+        if not pid:
+            die("not a Jacket project")
+        s = state(pid)
+        remove(s["folder"], quiet=True)
+        init(s["folder"], s["base"])
+    elif cmd == "remove" and rest:
+        remove(rest[0])
+    else:
+        die("usage: jacket-project init|enter|reset|remove|list", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
