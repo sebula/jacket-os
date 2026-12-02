@@ -7,6 +7,7 @@
 #   jacket-app start <id> [options]        run its `start` script in it, now and at every start of the machine
 #   jacket-app stop <id>                   stop it (and no longer at the machine's start)
 #   jacket-app remove <id>                 stop it and delete its container (its data in the Mac's folders stays)
+#   jacket-app log <id> [lines]            its log: what it printed and what happened to it (killed, restarted)
 #   jacket-app run <id> | clean <id>       what the app's systemd unit runs, and runs after it
 #   options: --plugin <folder>             the plugin (default: /usr/local/lib/jacket/apps/<id>)
 #            --mac <folder>                files Jacket's app took from the Mac app (seen at /run/jacket-app/mac)
@@ -350,6 +351,46 @@ def cmd_remove(app_id):
     say(f"{app_id} removed")
 
 
+def events(app_id):
+    """What happened to the app in the last day that its user should know of: killed for want of memory, ended by a
+    crash, restarted. [{time, what, detail}], newest last, at most 10."""
+    r = sh("journalctl", "-u", f"jacket-app-{app_id}", "--since", "-24h", "-o", "short-iso", "--no-pager",
+           "--grep", "OOM killer|Main process exited|Scheduled restart", check=False).stdout
+    out = []
+    for line in r.splitlines():
+        stamp = line.split(" ", 1)[0]
+        if "OOM killer" in line:
+            out.append({"time": stamp, "what": "memory", "detail": "killed: the GPU machine ran out of memory"})
+        elif "Main process exited" in line and "status=0/" not in line:
+            m = re.search(r"code=(\w+), status=(\S+)", line)
+            detail = f"ended: {m.group(1)} {m.group(2)}" if m else "ended"
+            if m and m.group(2).startswith(("139", "SEGV", "11/")):
+                detail = "crashed (segmentation fault)"
+            elif m and m.group(2).startswith(("9/", "KILL")):
+                detail = "killed"
+            out.append({"time": stamp, "what": "crash", "detail": detail})
+        elif "Scheduled restart" in line and out:
+            out[-1]["restarted"] = True
+    # A kill for memory is also logged as the main process ending: one event for it.
+    merged = []
+    for e in out:
+        if merged and e["what"] == "crash" and merged[-1]["what"] == "memory" and e["time"][:16] == merged[-1]["time"][:16]:
+            merged[-1]["restarted"] = merged[-1].get("restarted") or e.get("restarted", False)
+            continue
+        if merged and e["what"] == "memory" and merged[-1]["what"] == "crash" and e["time"][:16] == merged[-1]["time"][:16]:
+            merged[-1] = {**e, "restarted": merged[-1].get("restarted", False) or e.get("restarted", False)}
+            continue
+        merged.append(e)
+    # An end the app did not choose, and that was not a stop asked for (Jacket's, the machine's power-off): a kill for
+    # memory, or one systemd started the app again after.
+    return [e for e in merged if e["what"] == "memory" or e.get("restarted")][-10:]
+
+
+def cmd_log(app_id, lines):
+    r = sh("journalctl", "-u", f"jacket-app-{app_id}", "-n", str(lines), "-o", "short-iso", "--no-pager", check=False)
+    sys.stdout.write(r.stdout)
+
+
 def size(path):
     r = subprocess.run(["du", "-sxb", path], capture_output=True, text=True)
     try:
@@ -372,7 +413,8 @@ def cmd_list():
             last = next((l.strip() for l in reversed(log.splitlines()) if l.strip() and "jacket-app-" not in l
                          and not l.startswith(("Main process", "Failed", "Scheduled", "Start request", "Stopped", "Started", "Consumed"))), "")
         out.append({"id": app_id, "version": s.get("version"), "settings": s.get("settings", {}),
-                    "running": running(app_id), "failed": failed, "last": last[:300], "bytes": size(f"{APPS}/{app_id}")})
+                    "running": running(app_id), "failed": failed, "last": last[:300], "bytes": size(f"{APPS}/{app_id}"),
+                    "events": events(app_id)})
     print(json.dumps(out))
 
 
@@ -388,6 +430,9 @@ def main():
     if len(a) < 2:
         die(f"{a[0]}: which app?")
     app_id = valid(a[1])
+    if a[0] == "log":
+        n = int(a[2]) if len(a) > 2 and a[2].isdigit() else 300
+        return cmd_log(app_id, min(n, 5000))
     o = options(a[2:])
     {"install": lambda: cmd_install(app_id, o), "start": lambda: cmd_start(app_id, o), "stop": lambda: cmd_stop(app_id),
      "remove": lambda: cmd_remove(app_id), "run": lambda: cmd_run(app_id), "clean": lambda: clean(app_id)
