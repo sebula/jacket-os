@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# jacket-app: apps on the GPU, each in a container of its own. Jacket's app adds them as plugins (a folder with
+# app.json and the scripts `install` and `start`), and runs this as root to install, start and stop them.
+#
+#   jacket-app list                        the apps installed here, as JSON: id, version, running, bytes
+#   jacket-app install <id> [options]      make the app's container and run its `install` script in it
+#   jacket-app start <id> [options]        run its `start` script in it, now and at every start of the machine
+#   jacket-app stop <id>                   stop it (and no longer at the machine's start)
+#   jacket-app remove <id>                 stop it and delete its container (its data in the Mac's folders stays)
+#   jacket-app run <id> | clean <id>       what the app's systemd unit runs, and runs after it
+#   options: --plugin <folder>             the plugin (default: /usr/local/lib/jacket/apps/<id>)
+#            --mac <folder>                files Jacket's app took from the Mac app (seen at /run/jacket-app/mac)
+#            --version <v>                 the Mac app's version, kept with the install
+#            --set <key>=<value>           a setting of the plugin's (its scripts see JACKET_SETTING_<KEY>)
+# The scripts also see MAC_HOME (the Mac user's home) and JACKET_MAC_VERSION (the Mac app's version).
+#
+# A container's files: this machine's system, read-only underneath, and a layer of the app's own on top, so
+# whatever the app's installer adds or changes stays in that layer; the app's home folder is its own too. Both are
+# in /var/lib/jacket-apps/<id>, which is all the app takes here. It gets the card, the Mac folders its plugin
+# names (at the same paths), and this machine's network; it runs as the Mac user's twin, who may use sudo in it.
+import json, os, pwd, re, shutil, subprocess, sys
+
+APPS = "/var/lib/jacket-apps"
+RUN = "/run/jacket-apps"
+PLUGINS = "/usr/local/lib/jacket/apps"
+UNIT = "/etc/systemd/system/jacket-app-{}.service"
+CAPS = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID",
+        "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL",
+        "CAP_AUDIT_WRITE"]
+
+
+def say(*a):
+    print("jacket-app:", *a, flush=True)
+
+
+def die(msg, code=1):
+    say(msg)
+    sys.exit(code)
+
+
+def sh(*a, check=True):
+    r = subprocess.run(list(a), capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"{a[0]} {a[1] if len(a) > 1 else ''}: {r.stderr.strip()}")
+    return r
+
+
+def twin():
+    """The Mac user's twin: the user of uid 500 and up with a home in /home."""
+    for p in pwd.getpwall():
+        if 500 <= p.pw_uid < 60000 and p.pw_dir.startswith("/home/"):
+            return p
+    die("no Mac user in this machine (jacket-seed makes it)")
+
+
+def valid(app_id):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,40}", app_id or ""):
+        die(f"not an app's name: {app_id!r}")
+    return app_id
+
+
+def options(args):
+    o = {"plugin": None, "mac": None, "version": None, "set": {}}
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--plugin", "--mac", "--version") and i + 1 < len(args):
+            o[k[2:]] = args[i + 1]
+            i += 2
+        elif k == "--set" and i + 1 < len(args) and "=" in args[i + 1]:
+            key, value = args[i + 1].split("=", 1)
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", key):
+                die(f"not a setting's name: {key!r}")
+            o["set"][key] = value
+            i += 2
+        else:
+            die(f"unknown option {k}")
+    return o
+
+
+def state_file(app_id):
+    return f"{APPS}/{app_id}/state.json"
+
+
+def state(app_id):
+    try:
+        with open(state_file(app_id)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(app_id, s):
+    with open(state_file(app_id), "w") as f:
+        json.dump(s, f, indent=1)
+
+
+def plugin(app_id, folder=None):
+    folder = folder or state(app_id).get("plugin") or f"{PLUGINS}/{app_id}"
+    try:
+        with open(f"{folder}/app.json") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError) as e:
+        die(f"no plugin for {app_id} in {folder}: {e}")
+    if manifest.get("id") != app_id:
+        die(f"the plugin in {folder} is not {app_id}'s")
+    return folder, manifest
+
+
+def folders(manifest, user):
+    """The Mac folders the plugin names (~ is the Mac user's home), which must be under /Users."""
+    out = []
+    for f in manifest.get("container", {}).get("folders", []):
+        p = os.path.normpath(f.replace("~", f"/Users/{user.pw_name}", 1) if f.startswith("~") else f)
+        if not p.startswith(f"/Users/{user.pw_name}/") or "/../" in p + "/":
+            die(f"the plugin names a folder outside the Mac user's home: {f}")
+        out.append(p)
+    return out
+
+
+def mounted(path):
+    return subprocess.run(["mountpoint", "-q", path]).returncode == 0
+
+
+def prepare(app_id, folder, manifest, mac, args, settings, version=None):
+    """The container's root (the overlay) and its description for crun, in /run/jacket-apps/<id>."""
+    user = twin()
+    base, run = f"{APPS}/{app_id}", f"{RUN}/{app_id}"
+    for d in ("upper", "work", "home"):
+        os.makedirs(f"{base}/{d}", exist_ok=True)
+    os.chown(f"{base}/home", user.pw_uid, user.pw_gid)
+    os.makedirs(f"{run}/root", exist_ok=True)
+    if not mounted(f"{run}/root"):
+        sh("mount", "-t", "overlay", "overlay", "-o",
+           f"lowerdir=/,upperdir={base}/upper,workdir={base}/work", f"{run}/root")
+    gpu = manifest.get("container", {}).get("gpu", True)
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name, "LANG": "C.UTF-8",
+        "MAC_HOME": f"/Users/{user.pw_name}", "JACKET_APP": app_id,
+    }
+    if version:
+        env["JACKET_MAC_VERSION"] = version      # the Mac app's version
+    if os.path.isdir("/usr/local/cuda"):
+        env["PATH"] = "/usr/local/cuda/bin:" + env["PATH"]
+        env["CUDA_HOME"] = "/usr/local/cuda"
+    for k, v in settings.items():
+        env["JACKET_SETTING_" + k.upper()] = str(v)
+    reg = "/usr/local/lib/jacket/aarch64/libjacketreg.so"
+    if gpu and not os.path.exists(reg):
+        reg = "/usr/local/lib/libjacketreg.so"
+    if gpu and os.path.exists(reg):
+        env["LD_PRELOAD"] = reg          # Jacket's memory helper, as for every program that may use the card
+        env["JACKET_WINDOW_NODE"] = "1"
+    mounts = [
+        {"destination": "/proc", "type": "proc", "source": "proc"},
+        {"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+        {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+         "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]},
+        {"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "nodev", "mode=1777"]},
+        {"destination": "/dev/mqueue", "type": "mqueue", "source": "mqueue", "options": ["nosuid", "noexec", "nodev"]},
+        {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]},
+        {"destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=755"]},
+        {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777"]},
+        {"destination": "/etc/resolv.conf", "type": "bind", "source": os.path.realpath("/etc/resolv.conf"), "options": ["bind", "ro"]},
+        {"destination": user.pw_dir, "type": "bind", "source": f"{base}/home", "options": ["bind"]},
+        {"destination": "/run/jacket-app/plugin", "type": "bind", "source": folder, "options": ["bind", "ro"]},
+    ]
+    if mac and os.path.isdir(mac):
+        mounts.append({"destination": "/run/jacket-app/mac", "type": "bind", "source": mac, "options": ["bind", "ro"]})
+    for f in folders(manifest, user):
+        if not os.path.isdir(f):
+            subprocess.run(["setpriv", f"--reuid={user.pw_uid}", f"--regid={user.pw_gid}", "--init-groups", "mkdir", "-p", f])
+        # The way to it in the container: /Users and the user's folder are empty folders of the system there (owner
+        # only), so they are made passable, the user's own folder as the user's.
+        os.makedirs(f"{run}/root{f}", exist_ok=True)
+        os.chmod(f"{run}/root/Users", 0o755)
+        d = f"{run}/root/Users/{user.pw_name}"
+        os.chown(d, user.pw_uid, user.pw_gid)
+        os.chmod(d, 0o755)
+        for sub in os.path.relpath(f, f"/Users/{user.pw_name}").split("/")[:-1]:
+            d += "/" + sub
+            os.chown(d, user.pw_uid, user.pw_gid)
+            os.chmod(d, 0o755)
+        mounts.append({"destination": f, "type": "bind", "source": f, "options": ["rbind"]})
+    devices = []
+    if gpu:
+        for d in ("nvidiactl", "nvidia0", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"):
+            try:
+                st = os.stat(f"/dev/{d}")
+            except OSError:
+                continue
+            devices.append({"path": f"/dev/{d}", "type": "c", "major": os.major(st.st_rdev), "minor": os.minor(st.st_rdev),
+                            "fileMode": 0o666, "uid": 0, "gid": 0})
+    groups = [g for g in os.getgrouplist(user.pw_name, user.pw_gid)]
+    config = {
+        "ociVersion": "1.0.2",
+        "process": {
+            "terminal": False,
+            "user": {"uid": user.pw_uid, "gid": user.pw_gid, "additionalGids": groups},
+            "args": args,
+            "env": [f"{k}={v}" for k, v in env.items()],
+            "cwd": user.pw_dir,
+            "capabilities": {"bounding": CAPS, "effective": CAPS, "permitted": CAPS},
+            "noNewPrivileges": False,
+        },
+        "root": {"path": "root", "readonly": False},
+        "hostname": f"jacket-{app_id}",
+        "mounts": mounts,
+        "linux": {
+            # This machine's network (no network space of its own): its ports are forwarded to the Mac by Jacket.
+            "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}],
+            "devices": devices,
+            "rootfsPropagation": "rprivate",
+        },
+    }
+    with open(f"{run}/config.json", "w") as f:
+        json.dump(config, f, indent=1)
+    return run
+
+
+def clean(app_id):
+    run = f"{RUN}/{app_id}"
+    for name in (f"jacket-app-{app_id}", f"jacket-app-{app_id}-install"):
+        subprocess.run(["crun", "delete", "-f", name], capture_output=True)
+    if mounted(f"{run}/root"):
+        subprocess.run(["umount", "-l", f"{run}/root"])
+
+
+def script(folder, name):
+    if not os.path.isfile(f"{folder}/{name}"):
+        die(f"the plugin has no `{name}`")
+    return ["/bin/sh", f"/run/jacket-app/plugin/{name}"]
+
+
+def cmd_install(app_id, o):
+    folder, manifest = plugin(app_id, o["plugin"])
+    if running(app_id):
+        die(f"{app_id} is running: stop it first")
+    clean(app_id)
+    s = state(app_id) if os.path.isdir(f"{APPS}/{app_id}") else {}
+    os.makedirs(f"{APPS}/{app_id}", exist_ok=True)
+    settings = {**s.get("settings", {}), **o["set"]}
+    run = prepare(app_id, folder, manifest, o["mac"], script(folder, "install"), settings, o["version"])
+    say(f"installing {manifest.get('name', app_id)} in its container")
+    r = subprocess.run(["systemd-run", "--quiet", "--scope", "--slice=jacket.slice", "-p", "AllowedMemoryNodes=0-1",
+                        "--", "crun", "--cgroup-manager=disabled", "run", "--bundle", run, f"jacket-app-{app_id}-install"])
+    clean(app_id)
+    if r.returncode:
+        die(f"installing {app_id} failed (status {r.returncode})", r.returncode)
+    save_state(app_id, {"plugin": folder, "version": o["version"] or manifest.get("version"), "settings": settings,
+                        "mac": o["mac"]})
+    say(f"{app_id} installed")
+
+
+def running(app_id):
+    return sh("systemctl", "is-active", f"jacket-app-{app_id}", check=False).stdout.strip() == "active"
+
+
+def cmd_start(app_id, o):
+    if not os.path.isfile(state_file(app_id)):
+        die(f"{app_id} is not installed")
+    s = state(app_id)
+    if o["set"]:
+        s["settings"] = {**s.get("settings", {}), **o["set"]}
+        save_state(app_id, s)
+    folder, manifest = plugin(app_id)
+    script(folder, "start")
+    with open(UNIT.format(app_id), "w") as f:
+        f.write(f"""# Written by jacket-app: {manifest.get('name', app_id)} on the GPU, in its container.
+[Unit]
+Description=Jacket app: {manifest.get('name', app_id)}
+After=jacket-gpu.service network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/jacket-app run {app_id}
+ExecStopPost=/usr/local/bin/jacket-app clean {app_id}
+Restart=on-failure
+RestartSec=3
+Slice=jacket.slice
+AllowedMemoryNodes=0-1
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
+""")
+    sh("systemctl", "daemon-reload")
+    sh("systemctl", "enable", "-q", f"jacket-app-{app_id}")
+    sh("systemctl", "restart", f"jacket-app-{app_id}")
+    say(f"{app_id} started")
+
+
+def cmd_run(app_id):
+    s = state(app_id)
+    folder, manifest = plugin(app_id)
+    run = prepare(app_id, folder, manifest, s.get("mac"), script(folder, "start"), s.get("settings", {}), s.get("version"))
+    subprocess.run(["crun", "delete", "-f", f"jacket-app-{app_id}"], capture_output=True)
+    os.execvp("crun", ["crun", "--cgroup-manager=disabled", "run", "--bundle", run, f"jacket-app-{app_id}"])
+
+
+def cmd_stop(app_id):
+    if os.path.exists(UNIT.format(app_id)):
+        sh("systemctl", "disable", "-q", "--now", f"jacket-app-{app_id}", check=False)
+    clean(app_id)
+    say(f"{app_id} stopped")
+
+
+def cmd_remove(app_id):
+    cmd_stop(app_id)
+    if os.path.exists(UNIT.format(app_id)):
+        os.remove(UNIT.format(app_id))
+        sh("systemctl", "daemon-reload")
+    if mounted(f"{RUN}/{app_id}/root"):
+        die(f"{app_id}'s container is still in use")
+    shutil.rmtree(f"{APPS}/{app_id}", ignore_errors=True)
+    shutil.rmtree(f"{RUN}/{app_id}", ignore_errors=True)
+    say(f"{app_id} removed")
+
+
+def size(path):
+    r = subprocess.run(["du", "-sxb", path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def cmd_list():
+    out = []
+    for app_id in sorted(os.listdir(APPS)) if os.path.isdir(APPS) else []:
+        if not os.path.isfile(state_file(app_id)):
+            continue
+        s = state(app_id)
+        out.append({"id": app_id, "version": s.get("version"), "settings": s.get("settings", {}),
+                    "running": running(app_id), "bytes": size(f"{APPS}/{app_id}")})
+    print(json.dumps(out))
+
+
+def main():
+    if os.geteuid() != 0:
+        die("run as root")
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__ or open(__file__).read().split("\nimport ")[0])
+        return
+    if a[0] == "list":
+        return cmd_list()
+    if len(a) < 2:
+        die(f"{a[0]}: which app?")
+    app_id = valid(a[1])
+    o = options(a[2:])
+    {"install": lambda: cmd_install(app_id, o), "start": lambda: cmd_start(app_id, o), "stop": lambda: cmd_stop(app_id),
+     "remove": lambda: cmd_remove(app_id), "run": lambda: cmd_run(app_id), "clean": lambda: clean(app_id)
+     }.get(a[0], lambda: die(f"unknown command {a[0]}"))()
+
+
+main()
