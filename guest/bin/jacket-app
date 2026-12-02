@@ -156,13 +156,22 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
     if os.path.isdir("/usr/local/cuda"):
         env["PATH"] = "/usr/local/cuda/bin:" + env["PATH"]
         env["CUDA_HOME"] = "/usr/local/cuda"
-    # Settings that name a file on the Mac ("file", "model" when it is a path): under the user's home, with ~ for it;
-    # the file is given to the container, read-only, at the same path.
+    # Settings that name a file on the Mac ("file", "model" when it is a path), or a folder ("folder"): under the
+    # user's home, with ~ for it; a file is given to the container read-only, a folder to read and write (made when
+    # it is not there), both at the same path.
     kinds = {x.get("key"): x.get("type") for x in manifest.get("settings", [])}
-    files = []
+    defaults = {x.get("key"): x.get("default", "") for x in manifest.get("settings", [])}
+    files, chosen_folders = [], []
+    for k in kinds:
+        settings.setdefault(k, defaults.get(k, ""))
     for k, v in settings.items():
         v = str(v)
-        if kinds.get(k) in ("file", "model") and (v.startswith("/") or v.startswith("~")):
+        if kinds.get(k) == "folder" and (v.startswith("/") or v.startswith("~")):
+            v = os.path.normpath(f"/Users/{user.pw_name}" + v[1:] if v.startswith("~") else v)
+            if not v.startswith(f"/Users/{user.pw_name}/"):
+                die(f"{v}: not a folder in the Mac user's home")
+            chosen_folders.append(v)
+        elif kinds.get(k) in ("file", "model") and (v.startswith("/") or v.startswith("~")):
             v = os.path.normpath(f"/Users/{user.pw_name}" + v[1:] if v.startswith("~") else v)
             if not v.startswith(f"/Users/{user.pw_name}/") or not os.path.isfile(v):
                 die(f"{v}: not a file in the Mac user's home")
@@ -190,7 +199,7 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
     ]
     if mac and os.path.isdir(mac):
         mounts.append({"destination": "/run/jacket-app/mac", "type": "bind", "source": mac, "options": ["bind", "ro"]})
-    for f in folders(manifest, user):
+    for f in folders(manifest, user) + chosen_folders:
         if not os.path.isdir(f):
             subprocess.run(["setpriv", f"--reuid={user.pw_uid}", f"--regid={user.pw_gid}", "--init-groups", "mkdir", "-p", f])
         # The way to it in the container: /Users and the user's folder are empty folders of the system there (owner
@@ -262,7 +271,12 @@ def clean(app_id):
 def script(folder, name):
     if not os.path.isfile(f"{folder}/{name}"):
         die(f"the plugin has no `{name}`")
-    return ["/bin/sh", f"/run/jacket-app/plugin/{name}"]
+    # Not the script itself as the container's first process: Linux gives the first process of a PID namespace no
+    # signal it has no handler for, so a server that installs none (Python's) would ignore the stop and be killed
+    # after TimeoutStopSec. A shell stays first and passes the stop on, then waits for the script to end.
+    shim = ('sh "$0" & c=$!; trap \'kill -TERM $c 2>/dev/null\' TERM; trap \'kill -INT $c 2>/dev/null\' INT; '
+            's=0; while kill -0 $c 2>/dev/null; do wait $c; s=$?; done; exit $s')
+    return ["/bin/sh", "-c", shim, f"/run/jacket-app/plugin/{name}"]
 
 
 def cmd_install(app_id, o):
@@ -313,6 +327,8 @@ Slice=jacket.slice
 AllowedMemoryNodes=0-1
 KillMode=mixed
 TimeoutStopSec=20
+# What the first process exits with when the stop it passed on ended the server (SIGTERM, SIGINT).
+SuccessExitStatus=143 130
 
 [Install]
 WantedBy=multi-user.target
@@ -335,6 +351,8 @@ def cmd_run(app_id):
 def cmd_stop(app_id):
     if os.path.exists(UNIT.format(app_id)):
         sh("systemctl", "disable", "-q", "--now", f"jacket-app-{app_id}", check=False)
+        # Stopped when asked: not a failure, even when it had to be killed.
+        sh("systemctl", "reset-failed", f"jacket-app-{app_id}", check=False)
     clean(app_id)
     say(f"{app_id} stopped")
 
