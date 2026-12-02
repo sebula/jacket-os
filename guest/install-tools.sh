@@ -10,6 +10,8 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 V=${1:?version}
 for b in "$HERE"/bin/*; do if [ -f "$b" ]; then install -m 755 "$b" "/usr/local/bin/$(basename "$b")"; fi; done
+# What earlier tools put here and these do not have: llama.cpp, an app plugin now (jacket-app), and its service tool.
+rm -f /usr/local/bin/jacket-service; rm -rf /usr/local/llama.cpp
 # lib/ -> /usr/local/lib/jacket: libraries of Jacket's that do not come with the image (x86_64/libjacketreg.so)
 if [ -d "$HERE/lib" ]; then mkdir -p /usr/local/lib/jacket && cp -R "$HERE/lib/." /usr/local/lib/jacket/; fi
 install -m 755 "$HERE/boot/jacket-guest-boot.sh" /usr/local/sbin/jacket-guest-boot.sh

@@ -11,8 +11,10 @@
 #   options: --plugin <folder>             the plugin (default: /usr/local/lib/jacket/apps/<id>)
 #            --mac <folder>                files Jacket's app took from the Mac app (seen at /run/jacket-app/mac)
 #            --version <v>                 the Mac app's version, kept with the install
-#            --set <key>=<value>           a setting of the plugin's (its scripts see JACKET_SETTING_<KEY>)
-# The scripts also see MAC_HOME (the Mac user's home) and JACKET_MAC_VERSION (the Mac app's version).
+#            --set <key>=<value>           a setting of the plugin's (its scripts see JACKET_SETTING_<KEY>); the
+#                                          ones given replace those kept
+# The scripts also see MAC_HOME (the Mac user's home), JACKET_MAC_VERSION (the Mac app's version) and JACKET_LISTEN (the
+# address a server listens on: the one Jacket's port forwards from the Mac reach).
 #
 # A container's files: this machine's system, read-only underneath, and a layer of the app's own on top, so
 # whatever the app's installer adds or changes stays in that layer; the app's home folder is its own too. Both are
@@ -118,6 +120,14 @@ def folders(manifest, user):
     return out
 
 
+def listen_address():
+    """The address Jacket's port forwards from the Mac reach in this machine (its own on the network QEMU gives it):
+    an app's server listens there only, not on every address."""
+    r = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout
+    m = re.search(r"\bsrc (\d+\.\d+\.\d+\.\d+)", r)
+    return m.group(1) if m else "0.0.0.0"
+
+
 def mounted(path):
     return subprocess.run(["mountpoint", "-q", path]).returncode == 0
 
@@ -141,11 +151,22 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
     }
     if version:
         env["JACKET_MAC_VERSION"] = version      # the Mac app's version
+    env["JACKET_LISTEN"] = listen_address()
     if os.path.isdir("/usr/local/cuda"):
         env["PATH"] = "/usr/local/cuda/bin:" + env["PATH"]
         env["CUDA_HOME"] = "/usr/local/cuda"
+    # Settings that name a file on the Mac ("file", "model" when it is a path): under the user's home, with ~ for it;
+    # the file is given to the container, read-only, at the same path.
+    kinds = {x.get("key"): x.get("type") for x in manifest.get("settings", [])}
+    files = []
     for k, v in settings.items():
-        env["JACKET_SETTING_" + k.upper()] = str(v)
+        v = str(v)
+        if kinds.get(k) in ("file", "model") and (v.startswith("/") or v.startswith("~")):
+            v = os.path.normpath(f"/Users/{user.pw_name}" + v[1:] if v.startswith("~") else v)
+            if not v.startswith(f"/Users/{user.pw_name}/") or not os.path.isfile(v):
+                die(f"{v}: not a file in the Mac user's home")
+            files.append(v)
+        env["JACKET_SETTING_" + k.upper()] = v
     reg = "/usr/local/lib/jacket/aarch64/libjacketreg.so"
     if gpu and not os.path.exists(reg):
         reg = "/usr/local/lib/libjacketreg.so"
@@ -183,6 +204,16 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
             os.chown(d, user.pw_uid, user.pw_gid)
             os.chmod(d, 0o755)
         mounts.append({"destination": f, "type": "bind", "source": f, "options": ["rbind"]})
+    for f in files:
+        os.makedirs(os.path.dirname(f"{run}/root{f}"), exist_ok=True)
+        open(f"{run}/root{f}", "a").close()
+        os.chmod(f"{run}/root/Users", 0o755)
+        d = f"{run}/root/Users/{user.pw_name}"
+        for sub in [""] + os.path.relpath(os.path.dirname(f), f"/Users/{user.pw_name}").split("/"):
+            d = d + "/" + sub if sub and sub != "." else d
+            os.chown(d, user.pw_uid, user.pw_gid)
+            os.chmod(d, 0o755)
+        mounts.append({"destination": f, "type": "bind", "source": f, "options": ["bind", "ro"]})
     devices = []
     if gpu:
         for d in ("nvidiactl", "nvidia0", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"):
@@ -240,7 +271,7 @@ def cmd_install(app_id, o):
     clean(app_id)
     s = state(app_id) if os.path.isdir(f"{APPS}/{app_id}") else {}
     os.makedirs(f"{APPS}/{app_id}", exist_ok=True)
-    settings = {**s.get("settings", {}), **o["set"]}
+    settings = o["set"] or s.get("settings", {})      # the settings given are all of them
     run = prepare(app_id, folder, manifest, o["mac"], script(folder, "install"), settings, o["version"])
     say(f"installing {manifest.get('name', app_id)} in its container")
     r = subprocess.run(["systemd-run", "--quiet", "--scope", "--slice=jacket.slice", "-p", "AllowedMemoryNodes=0-1",
@@ -262,7 +293,7 @@ def cmd_start(app_id, o):
         die(f"{app_id} is not installed")
     s = state(app_id)
     if o["set"]:
-        s["settings"] = {**s.get("settings", {}), **o["set"]}
+        s["settings"] = o["set"]                         # all of them: a setting the plugin no longer has goes
         save_state(app_id, s)
     folder, manifest = plugin(app_id)
     script(folder, "start")
@@ -287,6 +318,7 @@ WantedBy=multi-user.target
 """)
     sh("systemctl", "daemon-reload")
     sh("systemctl", "enable", "-q", f"jacket-app-{app_id}")
+    sh("systemctl", "reset-failed", f"jacket-app-{app_id}", check=False)     # a start after it gave up
     sh("systemctl", "restart", f"jacket-app-{app_id}")
     say(f"{app_id} started")
 
@@ -332,8 +364,15 @@ def cmd_list():
         if not os.path.isfile(state_file(app_id)):
             continue
         s = state(app_id)
+        # A failed one (stopped by itself, systemd gave up restarting it) with the last thing it said.
+        failed = sh("systemctl", "is-failed", "--quiet", f"jacket-app-{app_id}", check=False).returncode == 0
+        last = ""
+        if failed:
+            log = sh("journalctl", "-u", f"jacket-app-{app_id}", "-n", "40", "-o", "cat", "--no-pager", check=False).stdout
+            last = next((l.strip() for l in reversed(log.splitlines()) if l.strip() and "jacket-app-" not in l
+                         and not l.startswith(("Main process", "Failed", "Scheduled", "Start request", "Stopped", "Started", "Consumed"))), "")
         out.append({"id": app_id, "version": s.get("version"), "settings": s.get("settings", {}),
-                    "running": running(app_id), "bytes": size(f"{APPS}/{app_id}")})
+                    "running": running(app_id), "failed": failed, "last": last[:300], "bytes": size(f"{APPS}/{app_id}")})
     print(json.dumps(out))
 
 
