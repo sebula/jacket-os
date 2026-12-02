@@ -1,0 +1,12 @@
+# Jacket: keeps the machine's file cache small, so that its memory goes back to the Mac (guest/bin/jacket-memory).
+[Unit]
+Description=Jacket: file cache kept small, its memory back to the Mac
+
+[Service]
+ExecStart=/usr/local/bin/jacket-memory
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

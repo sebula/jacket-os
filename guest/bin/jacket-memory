@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+# jacket-memory: keeps this machine's file cache small, and has free memory handed back to the Mac in small blocks too,
+# so that what it does not use goes back to the Mac.
+#
+# Linux keeps the files it has read in memory (models of several GB, libraries) until it needs the memory for
+# something else; it never counts that memory as free. On the Mac it is the GPU machine's (QEMU's), although macOS
+# caches the same files itself: a model read once stayed there as 9.5 GB of this machine's memory (2026-12-02). Every
+# 20 s, file cache beyond the limit (JACKET_CACHE_MB, default 1024) is given up, the least recently used first, through
+# the kernel's proactive reclaim (memory.reclaim of the root cgroup); what it frees, free page reporting hands back to
+# the Mac. Files read again come from the Mac's own cache.
+import os, time
+
+LIMIT = int(os.environ.get("JACKET_CACHE_MB", "1024")) << 20
+
+# Free memory goes back to the Mac in blocks the kernel reports (virtio-balloon's free page reporting); by default
+# only blocks of 2 MB and more (order 9), so free memory in smaller pieces stayed with the machine: 4 GB of its free
+# 13.8 GB (2026-12-02). From 128 KB (order 5): QEMU's charge on the Mac went from 16 GB to 11 GB.
+try:
+    with open("/sys/module/page_reporting/parameters/page_reporting_order", "w") as f:
+        f.write(os.environ.get("JACKET_REPORT_ORDER", "5"))
+except OSError:
+    pass
+STEP = 512 << 20                                       # at most this much a time, so the machine never stalls on it
+
+
+def stat():
+    out = {}
+    with open("/sys/fs/cgroup/memory.stat") as f:
+        for line in f:
+            k, v = line.split()
+            out[k] = int(v)
+    return out
+
+
+while True:
+    try:
+        s = stat()
+        # Shared memory (tmpfs, /dev/shm) counts as file but cannot be given up without swap.
+        cache = s.get("file", 0) - s.get("shmem", 0)
+        excess = cache - LIMIT
+        while excess > 0:
+            n = min(excess, STEP)
+            try:
+                with open("/sys/fs/cgroup/memory.reclaim", "w") as f:
+                    f.write(str(n))
+            except OSError:
+                break                                  # less could be reclaimed than asked: enough for now
+            excess -= n
+    except Exception:
+        pass
+    time.sleep(20)
