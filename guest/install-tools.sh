@@ -22,6 +22,10 @@ if [ -d "$HERE/lib" ]; then
     cmp -s "$HERE/lib/$f" "/usr/local/lib/jacket/$f" && continue
     cp -p "$HERE/lib/$f" "/usr/local/lib/jacket/$f.new.$$" && mv -f "/usr/local/lib/jacket/$f.new.$$" "/usr/local/lib/jacket/$f"
   done
+  # Plugins Jacket no longer carries: gone here too (their installed containers are removed by Jacket's app).
+  for d in /usr/local/lib/jacket/apps/*/; do
+    [ -d "$d" ] && [ ! -d "$HERE/lib/apps/$(basename "$d")" ] && rm -rf "$d"
+  done
 fi
 install -m 755 "$HERE/boot/jacket-guest-boot.sh" /usr/local/sbin/jacket-guest-boot.sh
 install -d /usr/local/lib/jacket

@@ -5,6 +5,9 @@
 #   jacket-app list                        the apps installed here, as JSON: id, version, running, bytes
 #   jacket-app install <id> [options]      make the app's container and run its `install` script in it
 #   jacket-app start <id> [options]        run its `start` script in it, now and at every start of the machine
+#   jacket-app start <id> --launch <json>  run it for the Mac app that asked (its backend, Jacket's stand-in taking
+#                                          its place): now only, with what the Mac app gave it ({"args", "cwd",
+#                                          "env"}, seen as JACKET_LAUNCH)
 #   jacket-app stop <id>                   stop it (and no longer at the machine's start)
 #   jacket-app remove <id>                 stop it and delete its container (its data in the Mac's folders stays)
 #   jacket-app log <id> [lines]            its log: what it printed and what happened to it (killed, restarted)
@@ -20,7 +23,8 @@
 # A container's files: this machine's system, read-only underneath, and a layer of the app's own on top, so
 # whatever the app's installer adds or changes stays in that layer; the app's home folder is its own too. Both are
 # in /var/lib/jacket-apps/<id>, which is all the app takes here. It gets the card, the Mac folders its plugin
-# names (at the same paths), and this machine's network; it runs as the Mac user's twin, who may use sudo in it.
+# names (at the same paths; "home": the Mac user's whole home, for the backend of a Mac app that reaches all of it
+# itself), and this machine's network; it runs as the Mac user's twin, who may use sudo in it.
 import json, os, pwd, re, shutil, subprocess, sys
 
 APPS = "/var/lib/jacket-apps"
@@ -63,11 +67,11 @@ def valid(app_id):
 
 
 def options(args):
-    o = {"plugin": None, "mac": None, "version": None, "set": {}}
+    o = {"plugin": None, "mac": None, "version": None, "set": {}, "launch": None}
     i = 0
     while i < len(args):
         k = args[i]
-        if k in ("--plugin", "--mac", "--version") and i + 1 < len(args):
+        if k in ("--plugin", "--mac", "--version", "--launch") and i + 1 < len(args):
             o[k[2:]] = args[i + 1]
             i += 2
         elif k == "--set" and i + 1 < len(args) and "=" in args[i + 1]:
@@ -112,7 +116,7 @@ def plugin(app_id, folder=None):
 
 def folders(manifest, user):
     """The Mac folders the plugin names (~ is the Mac user's home), which must be under /Users."""
-    out = []
+    out = [f"/Users/{user.pw_name}"] if manifest.get("container", {}).get("home") else []
     for f in manifest.get("container", {}).get("folders", []):
         p = os.path.normpath(f.replace("~", f"/Users/{user.pw_name}", 1) if f.startswith("~") else f)
         if not p.startswith(f"/Users/{user.pw_name}/") or "/../" in p + "/":
@@ -133,7 +137,7 @@ def mounted(path):
     return subprocess.run(["mountpoint", "-q", path]).returncode == 0
 
 
-def prepare(app_id, folder, manifest, mac, args, settings, version=None):
+def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=None):
     """The container's root (the overlay) and its description for crun, in /run/jacket-apps/<id>."""
     user = twin()
     base, run = f"{APPS}/{app_id}", f"{RUN}/{app_id}"
@@ -153,6 +157,8 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None):
     if version:
         env["JACKET_MAC_VERSION"] = version      # the Mac app's version
     env["JACKET_LISTEN"] = listen_address()
+    if launch:
+        env["JACKET_LAUNCH"] = json.dumps(launch)    # what the Mac app gave its backend
     if os.path.isdir("/usr/local/cuda"):
         env["PATH"] = "/usr/local/cuda/bin:" + env["PATH"]
         env["CUDA_HOME"] = "/usr/local/cuda"
@@ -309,7 +315,16 @@ def cmd_start(app_id, o):
     s = state(app_id)
     if o["set"]:
         s["settings"] = o["set"]                         # all of them: a setting the plugin no longer has goes
-        save_state(app_id, s)
+    if o["launch"]:
+        try:
+            launch = json.loads(o["launch"])
+            assert isinstance(launch.get("args"), list) and isinstance(launch.get("cwd", ""), str)
+        except Exception:
+            die("--launch: not {\"args\": [...], \"cwd\": ..., \"env\": {...}}")
+        s["launch"] = launch
+    else:
+        s.pop("launch", None)
+    save_state(app_id, s)
     folder, manifest = plugin(app_id)
     script(folder, "start")
     with open(UNIT.format(app_id), "w") as f:
@@ -334,7 +349,8 @@ SuccessExitStatus=143 130
 WantedBy=multi-user.target
 """)
     sh("systemctl", "daemon-reload")
-    sh("systemctl", "enable", "-q", f"jacket-app-{app_id}")
+    # A backend runs while its Mac app has it running, not at the machine's start.
+    sh("systemctl", "disable" if o["launch"] else "enable", "-q", f"jacket-app-{app_id}", check=False)
     sh("systemctl", "reset-failed", f"jacket-app-{app_id}", check=False)     # a start after it gave up
     sh("systemctl", "restart", f"jacket-app-{app_id}")
     say(f"{app_id} started")
@@ -343,7 +359,8 @@ WantedBy=multi-user.target
 def cmd_run(app_id):
     s = state(app_id)
     folder, manifest = plugin(app_id)
-    run = prepare(app_id, folder, manifest, s.get("mac"), script(folder, "start"), s.get("settings", {}), s.get("version"))
+    run = prepare(app_id, folder, manifest, s.get("mac"), script(folder, "start"), s.get("settings", {}), s.get("version"),
+                  s.get("launch"))
     subprocess.run(["crun", "delete", "-f", f"jacket-app-{app_id}"], capture_output=True)
     os.execvp("crun", ["crun", "--cgroup-manager=disabled", "run", "--bundle", run, f"jacket-app-{app_id}"])
 
