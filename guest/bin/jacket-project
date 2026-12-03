@@ -223,6 +223,15 @@ def enter(folder, cmd, as_root=False):
     os.chown(py, user.pw_uid, user.pw_gid)
     bind(py, f"{root}{PY_PATH.format(pid=pid)}")
     stand_ins(pid)
+    # Its prompt says where the shell is (Ubuntu's own .bashrc sets one after /etc/profile.d's).
+    rc = f"{root}/home/{user.pw_name}/.bashrc"
+    try:
+        if os.path.isfile(rc) and "JACKET_PROMPT" not in open(rc, errors="replace").read():
+            with open(rc, "a") as f:
+                f.write("\n# JACKET_PROMPT: a shell in a Jacket project's Linux, on the GPU\n"
+                        "PS1='\\[\\e[38;5;179m\\]⚡gpu\\[\\e[0m\\] \\w \\$ '\n")
+    except OSError:
+        pass
     try:
         open(f"{ROOT}/{pid}/used", "w").close()          # when it was last used (Jacket's app)
     except OSError:
