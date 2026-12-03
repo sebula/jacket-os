@@ -8,6 +8,8 @@
 #   jacket-project reset <dir>                                    the container made anew (the project's files stay)
 #   jacket-project remove <dir>                                   the container deleted
 #   jacket-project list                                           the projects' containers, as JSON
+#   jacket-project info <dir>                                     one project in detail, as JSON (Jacket's app)
+#   jacket-project stop <dir> <pid>                               a program running in it ended (Jacket's app)
 #   jacket-project tools <dir>                                    the commands installed in it (for the Mac's shims)
 #   jacket-project storage                                        what the machine's disk holds, as JSON (Jacket's app)
 #   jacket-project trim                                           unused blocks given back to the Mac's disk
@@ -24,7 +26,7 @@
 # helper, and the machine's CUDA toolkits read-only. The user is the Mac user's twin, who may use sudo in it.
 # This machine's own Python runs this, by its path: a PATH from the Mac can name a project's .venv first, whose
 # python is a stand-in that runs this again.
-import hashlib, json, os, pwd, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request
+import glob, hashlib, json, os, pwd, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, urllib.request
 
 ROOT = "/var/lib/jacket-projects"
 BASES = f"{ROOT}/bases"
@@ -33,6 +35,7 @@ LIBS = "/usr/lib/aarch64-linux-gnu"
 NV_INSIDE = "/usr/lib/jacket-nvidia"
 PY_PATH = "/Volumes/Jacket/opt/jacket/projects/{pid}/python"     # the project's Pythons, the same path on both sides
 STAND_INS = "/opt/jacket/projects"                                  # this machine's side of it
+USER_BINS = (".local/bin", ".cargo/bin", ".juliaup/bin", "go/bin", ".bun/bin", ".deno/bin")   # toolchains a user installs
 HELPERS = ["/usr/local/lib/jacket/aarch64/libjacketreg.so", "/usr/local/lib/libjacketreg.so"]
 
 
@@ -220,12 +223,17 @@ def enter(folder, cmd, as_root=False):
     os.chown(py, user.pw_uid, user.pw_gid)
     bind(py, f"{root}{PY_PATH.format(pid=pid)}")
     stand_ins(pid)
+    try:
+        open(f"{ROOT}/{pid}/used", "w").close()          # when it was last used (Jacket's app)
+    except OSError:
+        pass
     cwd = os.environ.get("JACKET_CWD") or os.getcwd()
     os.chroot(root)
     os.chdir(cwd if os.path.isdir(cwd) else (folder if os.path.isdir(folder) else "/"))
     env = {
         # Never the Mac home's own bin folders: they hold Mac programs.
-        "PATH": f"/home/{user.pw_name}/.local/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": ":".join(f"/home/{user.pw_name}/{d}" for d in USER_BINS)
+                + ":/usr/local/cuda/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": f"/home/{user.pw_name}" if not as_root else "/root",
         "USER": user.pw_name if not as_root else "root", "LOGNAME": user.pw_name if not as_root else "root",
         "LANG": "C.UTF-8", "TERM": os.environ.get("TERM", "xterm-256color"),
@@ -317,6 +325,157 @@ def find(folder):
         f = os.path.dirname(f)
 
 
+def tools(pid):
+    """The commands installed in a project's container, by name (the Mac's shims)."""
+    root = mount_root(pid)
+    user = twin()
+    names = set()
+    for d in [f"/home/{user.pw_name}/{b}" for b in USER_BINS] + ["/usr/local/bin", "/usr/local/go/bin"]:
+        try:
+            # A link counts as it is: its target is a path inside the container, not here.
+            names |= {n for n in os.listdir(root + d)
+                      if os.path.islink(f"{root}{d}/{n}") or os.access(f"{root}{d}/{n}", os.X_OK)}
+        except OSError:
+            pass
+    for n in ("python", "python3", "pip", "pip3", "nvcc", "nvidia-smi", "cmake", "ninja"):
+        if any(os.path.exists(f"{root}{d}/{n}") for d in ("/usr/bin", "/usr/local/cuda/bin")) or n in ("nvcc", "nvidia-smi"):
+            names.add(n)
+    return sorted(names)
+
+
+# One project in detail (Jacket's app): its Linux, the languages and tools in it with their versions, its Pythons and
+# Python environments, what of it runs now, and the space it takes.
+
+VERSIONS = r"""
+export PATH="$PATH:$HOME/.cargo/bin:$HOME/.juliaup/bin:$HOME/go/bin:/usr/local/go/bin"
+for t in python3 uv pip3 poetry conda pixi gcc g++ clang nvcc cmake ninja make rustc cargo go node npm bun deno julia java ruby dotnet; do
+  command -v "$t" >/dev/null 2>&1 || continue
+  case "$t" in
+    go) v=$(go version 2>&1);;
+    java) v=$(java -version 2>&1);;
+    nvcc) v=$(nvcc --version 2>&1 | grep -m1 release);;
+    *) v=$("$t" --version 2>&1 | head -n1);;
+  esac
+  printf '%s\t%s\n' "$t" "$(printf '%s' "$v" | tr '\n\t' '  ' | cut -c1-200)"
+done
+"""
+
+NOTABLE = {"torch": "PyTorch", "torchvision": "torchvision", "jax": "JAX", "jaxlib": None, "tensorflow": "TensorFlow",
+           "cupy": "CuPy", "transformers": "Transformers", "diffusers": "Diffusers", "vllm": "vLLM", "numba": "Numba",
+           "triton": "Triton", "onnxruntime-gpu": "ONNX Runtime", "xformers": "xFormers", "accelerate": "Accelerate",
+           "bitsandbytes": "bitsandbytes", "flash-attn": "FlashAttention", "llama-cpp-python": "llama-cpp-python"}
+
+
+def python_envs(folder):
+    """The project's Python environments (.venv and the like): their Python, how many packages, the notable ones."""
+    out = []
+    for name in (".venv", "venv", "env", ".env"):
+        cfg = f"{folder}/{name}/pyvenv.cfg"
+        if not os.path.isfile(cfg):
+            continue
+        conf = {}
+        for line in open(cfg, errors="replace"):
+            k, _, v = line.partition("=")
+            conf[k.strip()] = v.strip()
+        packages, notable = 0, []
+        for sp in sorted(glob.glob(f"{folder}/{name}/lib/python3*/site-packages")):
+            for d in os.listdir(sp):
+                if not d.endswith(".dist-info"):
+                    continue
+                packages += 1
+                pkg, _, ver = d[:-10].partition("-")
+                key = pkg.lower().replace("_", "-")
+                if key.startswith("cupy-cuda"):
+                    key = "cupy"
+                if NOTABLE.get(key):
+                    item = {"name": NOTABLE[key], "version": ver}
+                    if key == "torch":
+                        try:
+                            m = re.search(r"^cuda[^=]*=\s*['\"]([\d.]+)['\"]", open(f"{sp}/torch/version.py").read(), re.M)
+                            item["cuda"] = m.group(1) if m else None
+                        except OSError:
+                            pass
+                    notable.append(item)
+        out.append({"name": name, "python": conf.get("version_info") or conf.get("version") or "",
+                    "packages": packages, "notable": sorted(notable, key=lambda x: x["name"].lower())})
+    return out
+
+
+def running(pid):
+    """What runs in the project's container now, with the GPU memory each uses."""
+    root = f"{ROOT}/{pid}/root"
+    gpu = {}
+    r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        try:
+            p, mem = [x.strip() for x in line.split(",")]
+            gpu[int(p)] = int(mem) * 1024 * 1024
+        except ValueError:
+            pass
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            if os.readlink(f"/proc/{p}/root") != root:
+                continue
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in argv if a]
+        if not args:
+            continue
+        cmd = " ".join([os.path.basename(args[0])] + args[1:])
+        out.append({"pid": int(p), "command": cmd[:160], "gpu_bytes": gpu.get(int(p), 0)})
+    return sorted(out, key=lambda x: (-x["gpu_bytes"], x["pid"]))
+
+
+def info(folder):
+    pid = find(folder) or die("not a Jacket project")
+    s = state(pid)
+    d = f"{ROOT}/{pid}"
+    root = mount_root(pid)
+    os_name = ""
+    try:
+        rel = dict(l.rstrip("\n").split("=", 1) for l in open(f"{root}/etc/os-release") if "=" in l)
+        os_name = rel.get("PRETTY_NAME", "").strip('"')
+    except OSError:
+        pass
+    r = subprocess.run([sys.executable, __file__, "enter", s["folder"], "--", "/bin/sh", "-c", VERSIONS],
+                       capture_output=True, text=True, timeout=60)
+    langs = []
+    for line in r.stdout.splitlines():
+        t, _, text = line.partition("\t")
+        m = re.search(r"\d+\.\d+(?:\.\d+)?", text)
+        langs.append({"tool": t, "version": m.group(0) if m else ""})
+    pys = []
+    try:
+        pys = sorted({m.group(1) for n in os.listdir(f"{d}/python")
+                      if (m := re.match(r"cpython-(\d+\.\d+\.\d+)", n))}, key=lambda v: [int(x) for x in v.split(".")])
+    except OSError:
+        pass
+    wanted = ""
+    for f in (f"{s['folder']}/.python-version",):
+        try:
+            wanted = open(f).readline().strip()
+        except OSError:
+            pass
+    cuda = sorted(n[5:] for n in os.listdir("/usr/local") if re.fullmatch(r"cuda-\d+\.\d+", n))
+    default_cuda = os.path.basename(os.readlink("/usr/local/cuda"))[5:] if os.path.islink("/usr/local/cuda") else ""
+    stamp = lambda p: int(os.stat(p).st_mtime) if os.path.exists(p) else None
+    print(json.dumps({
+        "id": pid, "folder": s["folder"], "base": s["base"], "os": os_name,
+        "created": stamp(f"{d}/project.json"), "used": stamp(f"{d}/used"),
+        "missing": not os.path.isdir(s["folder"]),
+        "system_bytes": size(f"{d}/upper"), "python_bytes": size(f"{d}/python"),
+        "languages": langs, "pythons": pys, "python_wanted": wanted,
+        "envs": python_envs(s["folder"]) if os.path.isdir(s["folder"]) else [],
+        "cuda": cuda, "cuda_default": default_cuda,
+        "tools": tools(pid), "running": running(pid),
+    }))
+
+
 # Making a project's container
 
 SETUP = r"""
@@ -400,6 +559,22 @@ def main(a):
                 out.append({"id": pid, **s, "bytes": size(f"{ROOT}/{pid}/upper", f"{ROOT}/{pid}/python"),
                             "pythons": pythons(pid), "missing": not os.path.isdir(s["folder"])})
         print(json.dumps(out))
+    elif cmd == "info" and rest:
+        info(rest[0])
+    elif cmd == "stop" and len(rest) == 2 and rest[1].isdigit():
+        pid = find(rest[0]) or die("not a Jacket project")
+        p = int(rest[1])
+        try:
+            if os.readlink(f"/proc/{p}/root") != f"{ROOT}/{pid}/root":
+                die("not a program of this project")
+        except OSError:
+            return
+        os.kill(p, signal.SIGTERM)
+        for _ in range(30):
+            time.sleep(0.1)
+            if not os.path.exists(f"/proc/{p}"):
+                return
+        os.kill(p, signal.SIGKILL)
     elif cmd == "init" and rest:
         base = "ubuntu-24.04"
         if "--base" in rest:
@@ -423,20 +598,7 @@ def main(a):
         pid = find(rest[0])
         if not pid:
             die("not a Jacket project")
-        root = mount_root(pid)
-        user = twin()
-        names = set()
-        for d in (f"/home/{user.pw_name}/.local/bin", "/usr/local/bin"):
-            try:
-                # A link counts as it is: its target is a path inside the container, not here.
-                names |= {n for n in os.listdir(root + d)
-                          if os.path.islink(f"{root}{d}/{n}") or os.access(f"{root}{d}/{n}", os.X_OK)}
-            except OSError:
-                pass
-        for n in ("python", "python3", "pip", "pip3", "nvcc", "nvidia-smi", "cmake", "ninja"):
-            if any(os.path.exists(f"{root}{d}/{n}") for d in ("/usr/bin", "/usr/local/cuda/bin")) or n in ("nvcc", "nvidia-smi"):
-                names.add(n)
-        print("\n".join(sorted(names)))
+        print("\n".join(tools(pid)))
     elif cmd == "storage":
         st = os.statvfs("/")
         cuda = {n[5:]: size(f"/usr/local/{n}") for n in sorted(os.listdir("/usr/local")) if re.fullmatch(r"cuda-\d+\.\d+", n)}
