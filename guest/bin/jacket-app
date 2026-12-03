@@ -8,6 +8,9 @@
 #   jacket-app start <id> --launch <json>  run it for the Mac app that asked (its backend, Jacket's stand-in taking
 #                                          its place): now only, with what the Mac app gave it ({"args", "cwd",
 #                                          "env"}, seen as JACKET_LAUNCH)
+#     [--instance <name>]                  as one of several backends at once (a Mac app that runs one per model:
+#                                          Bionic): a unit and container of its own, the app's files shared; stop
+#                                          with the same --instance, or without it to stop them all
 #   jacket-app stop <id>                   stop it (and no longer at the machine's start)
 #   jacket-app remove <id>                 stop it and delete its container (its data in the Mac's folders stays)
 #   jacket-app log <id> [lines]            its log: what it printed and what happened to it (killed, restarted)
@@ -25,7 +28,7 @@
 # in /var/lib/jacket-apps/<id>, which is all the app takes here. It gets the card, the Mac folders its plugin
 # names (at the same paths; "home": the Mac user's whole home, for the backend of a Mac app that reaches all of it
 # itself), and this machine's network; it runs as the Mac user's twin, who may use sudo in it.
-import json, os, pwd, re, shutil, subprocess, sys
+import glob, json, os, pwd, re, shutil, subprocess, sys
 
 APPS = "/var/lib/jacket-apps"
 RUN = "/run/jacket-apps"
@@ -67,11 +70,16 @@ def valid(app_id):
 
 
 def options(args):
-    o = {"plugin": None, "mac": None, "version": None, "set": {}, "launch": None}
+    o = {"plugin": None, "mac": None, "version": None, "set": {}, "launch": None, "instance": None}
     i = 0
     while i < len(args):
         k = args[i]
-        if k in ("--plugin", "--mac", "--version", "--launch") and i + 1 < len(args):
+        if k == "--instance" and i + 1 < len(args):
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", args[i + 1]):
+                die(f"not an instance's name: {args[i + 1]!r}")
+            o["instance"] = args[i + 1]
+            i += 2
+        elif k in ("--plugin", "--mac", "--version", "--launch") and i + 1 < len(args):
             o[k[2:]] = args[i + 1]
             i += 2
         elif k == "--set" and i + 1 < len(args) and "=" in args[i + 1]:
@@ -83,6 +91,17 @@ def options(args):
         else:
             die(f"unknown option {k}")
     return o
+
+
+def unit_name(app_id, instance=None):
+    """The app's systemd unit and container, or one instance's."""
+    return f"jacket-app-{app_id}" + (f"--{instance}" if instance else "")
+
+
+def instances(app_id):
+    """The instances that have a unit now."""
+    pre = f"/etc/systemd/system/jacket-app-{app_id}--"
+    return [f[len(pre):-len(".service")] for f in glob.glob(pre + "*.service")]
 
 
 def state_file(app_id):
@@ -137,8 +156,9 @@ def mounted(path):
     return subprocess.run(["mountpoint", "-q", path]).returncode == 0
 
 
-def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=None):
-    """The container's root (the overlay) and its description for crun, in /run/jacket-apps/<id>."""
+def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=None, instance=None):
+    """The container's root (the overlay) and its description for crun, in /run/jacket-apps/<id> (an instance's
+    description in a folder of its own there, the root shared)."""
     user = twin()
     base, run = f"{APPS}/{app_id}", f"{RUN}/{app_id}"
     for d in ("upper", "work", "home"):
@@ -251,7 +271,7 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=
             "capabilities": {"bounding": CAPS, "effective": CAPS, "permitted": CAPS},
             "noNewPrivileges": False,
         },
-        "root": {"path": "root", "readonly": False},
+        "root": {"path": "root" if not instance else f"{run}/root", "readonly": False},
         "hostname": os.uname().nodename,          # this machine's: its /etc/hosts knows it (sudo asks)
         "mounts": mounts,
         "linux": {
@@ -261,15 +281,24 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=
             "rootfsPropagation": "rprivate",
         },
     }
-    with open(f"{run}/config.json", "w") as f:
+    bundle = run if not instance else f"{run}/i-{instance}"
+    os.makedirs(bundle, exist_ok=True)
+    with open(f"{bundle}/config.json", "w") as f:
         json.dump(config, f, indent=1)
-    return run
+    return bundle
 
 
-def clean(app_id):
+def clean(app_id, instance=None):
     run = f"{RUN}/{app_id}"
+    if instance:                                     # its container only: the root stays for the others
+        subprocess.run(["crun", "delete", "-f", unit_name(app_id, instance)], capture_output=True)
+        shutil.rmtree(f"{run}/i-{instance}", ignore_errors=True)
+        return
     for name in (f"jacket-app-{app_id}", f"jacket-app-{app_id}-install"):
         subprocess.run(["crun", "delete", "-f", name], capture_output=True)
+    if any(sh("systemctl", "is-active", unit_name(app_id, i), check=False).stdout.strip() == "active"
+           for i in instances(app_id)):
+        return                                       # instances still use the root
     if mounted(f"{run}/root"):
         subprocess.run(["umount", "-l", f"{run}/root"])
 
@@ -306,7 +335,8 @@ def cmd_install(app_id, o):
 
 
 def running(app_id):
-    return sh("systemctl", "is-active", f"jacket-app-{app_id}", check=False).stdout.strip() == "active"
+    return any(sh("systemctl", "is-active", unit_name(app_id, i), check=False).stdout.strip() == "active"
+               for i in [None] + instances(app_id))
 
 
 def cmd_start(app_id, o):
@@ -315,27 +345,35 @@ def cmd_start(app_id, o):
     s = state(app_id)
     if o["set"]:
         s["settings"] = o["set"]                         # all of them: a setting the plugin no longer has goes
+    inst = o["instance"]
+    if inst and not o["launch"]:
+        die("--instance is for a backend a Mac app started (--launch)")
     if o["launch"]:
         try:
             launch = json.loads(o["launch"])
             assert isinstance(launch.get("args"), list) and isinstance(launch.get("cwd", ""), str)
         except Exception:
             die("--launch: not {\"args\": [...], \"cwd\": ..., \"env\": {...}}")
-        s["launch"] = launch
+        if inst:
+            s.setdefault("launches", {})[inst] = launch
+        else:
+            s["launch"] = launch
     else:
         s.pop("launch", None)
     save_state(app_id, s)
     folder, manifest = plugin(app_id)
     script(folder, "start")
-    with open(UNIT.format(app_id), "w") as f:
+    unit = unit_name(app_id, inst)
+    flag = f" --instance {inst}" if inst else ""
+    with open(f"/etc/systemd/system/{unit}.service", "w") as f:
         f.write(f"""# Written by jacket-app: {manifest.get('name', app_id)} on the GPU, in its container.
 [Unit]
 Description=Jacket app: {manifest.get('name', app_id)}
 After=jacket-gpu.service network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/jacket-app run {app_id}
-ExecStopPost=/usr/local/bin/jacket-app clean {app_id}
+ExecStart=/usr/local/bin/jacket-app run {app_id}{flag}
+ExecStopPost=/usr/local/bin/jacket-app clean {app_id}{flag}
 Restart=on-failure
 RestartSec=3
 Slice=jacket.slice
@@ -350,22 +388,47 @@ WantedBy=multi-user.target
 """)
     sh("systemctl", "daemon-reload")
     # A backend runs while its Mac app has it running, not at the machine's start.
-    sh("systemctl", "disable" if o["launch"] else "enable", "-q", f"jacket-app-{app_id}", check=False)
-    sh("systemctl", "reset-failed", f"jacket-app-{app_id}", check=False)     # a start after it gave up
-    sh("systemctl", "restart", f"jacket-app-{app_id}")
-    say(f"{app_id} started")
+    sh("systemctl", "disable" if o["launch"] else "enable", "-q", unit, check=False)
+    sh("systemctl", "reset-failed", unit, check=False)     # a start after it gave up
+    sh("systemctl", "restart", unit)
+    say(f"{app_id} started" + (f" ({inst})" if inst else ""))
 
 
-def cmd_run(app_id):
+def cmd_run(app_id, inst=None):
     s = state(app_id)
     folder, manifest = plugin(app_id)
+    launch = (s.get("launches") or {}).get(inst) if inst else s.get("launch")
     run = prepare(app_id, folder, manifest, s.get("mac"), script(folder, "start"), s.get("settings", {}), s.get("version"),
-                  s.get("launch"))
-    subprocess.run(["crun", "delete", "-f", f"jacket-app-{app_id}"], capture_output=True)
-    os.execvp("crun", ["crun", "--cgroup-manager=disabled", "run", "--bundle", run, f"jacket-app-{app_id}"])
+                  launch, inst)
+    name = unit_name(app_id, inst)
+    subprocess.run(["crun", "delete", "-f", name], capture_output=True)
+    os.execvp("crun", ["crun", "--cgroup-manager=disabled", "run", "--bundle", run, name])
 
 
-def cmd_stop(app_id):
+def stop_instance(app_id, inst):
+    unit = unit_name(app_id, inst)
+    sh("systemctl", "stop", unit, check=False)
+    sh("systemctl", "reset-failed", unit, check=False)
+    try:
+        os.remove(f"/etc/systemd/system/{unit}.service")      # an instance lives as long as its backend
+    except OSError:
+        pass
+    clean(app_id, inst)
+    s = state(app_id)
+    if inst in (s.get("launches") or {}):
+        del s["launches"][inst]
+        save_state(app_id, s)
+
+
+def cmd_stop(app_id, inst=None):
+    if inst:
+        stop_instance(app_id, inst)
+        sh("systemctl", "daemon-reload")
+        say(f"{app_id} stopped ({inst})")
+        return
+    for i in instances(app_id):
+        stop_instance(app_id, i)
+    sh("systemctl", "daemon-reload")
     if os.path.exists(UNIT.format(app_id)):
         sh("systemctl", "disable", "-q", "--now", f"jacket-app-{app_id}", check=False)
         # Stopped when asked: not a failure, even when it had to be killed.
@@ -422,7 +485,8 @@ def events(app_id):
 
 
 def cmd_log(app_id, lines):
-    r = sh("journalctl", "-u", f"jacket-app-{app_id}", "-n", str(lines), "-o", "short-iso", "--no-pager", check=False)
+    r = sh("journalctl", "-u", f"jacket-app-{app_id}", "-u", f"jacket-app-{app_id}--*", "-n", str(lines), "-o", "short-iso",
+           "--no-pager", check=False)
     sys.stdout.write(r.stdout)
 
 
@@ -469,8 +533,9 @@ def main():
         n = int(a[2]) if len(a) > 2 and a[2].isdigit() else 300
         return cmd_log(app_id, min(n, 5000))
     o = options(a[2:])
-    {"install": lambda: cmd_install(app_id, o), "start": lambda: cmd_start(app_id, o), "stop": lambda: cmd_stop(app_id),
-     "remove": lambda: cmd_remove(app_id), "run": lambda: cmd_run(app_id), "clean": lambda: clean(app_id)
+    {"install": lambda: cmd_install(app_id, o), "start": lambda: cmd_start(app_id, o),
+     "stop": lambda: cmd_stop(app_id, o["instance"]), "remove": lambda: cmd_remove(app_id),
+     "run": lambda: cmd_run(app_id, o["instance"]), "clean": lambda: clean(app_id, o["instance"])
      }.get(a[0], lambda: die(f"unknown command {a[0]}"))()
 
 
