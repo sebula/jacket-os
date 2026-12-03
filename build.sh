@@ -9,6 +9,9 @@
 #   vmlinuz (gzipped), initrd.img
 #   machine.conf      which files Jacket's app boots
 #   manifest.txt      every package and version in the image, and the kernel and NVIDIA module versions
+#   system.tar.gz     the system update for machines made from an earlier image (guest/bin/jacket-system): the
+#                     kernel's modules (Jacket's NVIDIA modules among them) and libjacketreg.so; with vmlinuz,
+#                     initrd.img and machine.conf, Jacket's app updates such a machine in place at its next start
 #   nvidia/           NVIDIA's module source as fetched, and Jacket's patch (the modules' source; MIT/GPL-2.0)
 # sources.sh <out-dir> then fetches the source of every Debian package in the image.
 #
@@ -96,6 +99,12 @@ install -m 644 "$W/build/src/libjacketreg.so" "$R/usr/local/lib/libjacketreg.so"
 install -d "$R/opt/jacket/bin" "$R/mnt/data"
 cp -R "$HERE/image/files/." "$R/"
 
+# The system's version: the kernel, NVIDIA's modules, and Jacket's changes to them. A machine on another version is
+# updated (jacket-system) when Jacket's app carries this image.
+SYSTEM="$KVER/$NV/$(cat "$HERE/nvidia/window-node.patch" "$HERE/guest/lib/jacket_reg.c" | sha256sum | cut -c1-8)"
+install -d "$R/var/lib/jacket"
+echo "$SYSTEM" > "$R/var/lib/jacket/system-version"
+
 say "configuration"
 inroot "$R" systemctl enable -q systemd-networkd systemd-resolved jacket-seed jacket-gpu
 inroot "$R" systemctl mask -q systemd-networkd-wait-online
@@ -112,6 +121,14 @@ rm -rf "$R"/var/lib/apt/lists/* "$R"/var/log/*.log "$R"/var/cache/debconf/*-old
 } > "$OUT/manifest.txt"
 unmount_all
 
+say "system update ($SYSTEM)"
+S=$W/system
+rm -rf "$S" && mkdir -p "$S/modules" "$S/lib"
+cp -a "$R/lib/modules/$KVER" "$S/modules/"
+cp -p "$R/usr/local/lib/libjacketreg.so" "$S/lib/"
+echo "$SYSTEM" > "$S/SYSTEM"
+tar -C "$S" --owner=0 --group=0 -czf "$OUT/system.tar.gz" SYSTEM modules lib
+
 say "disk"
 gzip -9 -n -c "$R/boot/vmlinuz-$KVER" > "$OUT/vmlinuz"   # QEMU boots a gzipped arm64 kernel: 31 MB -> 12 MB
 cp "$R/boot/initrd.img-$KVER" "$OUT/initrd.img"
@@ -125,6 +142,7 @@ DISK=jacket-os.qcow2
 KERNEL=vmlinuz
 INITRD=initrd.img
 ROOT=/dev/vda
+SYSTEM=$SYSTEM
 EOF
 du -sh "$R" | sed 's/^/root file system: /'
 ls -l "$OUT/jacket-os.qcow2" "$OUT/vmlinuz" "$OUT/initrd.img" | awk '{print $5, $9}'

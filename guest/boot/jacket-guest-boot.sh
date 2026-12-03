@@ -5,6 +5,8 @@
 #   nvidia  vendors/nvidia.sh, installed as vendor-nvidia.sh (NVIDIA's driver, nvidia-uvm, device nodes; a clean unload at stop)
 #   amd, intel: not supported yet.
 log() { echo "jacket-gpu: $*"; }
+# A system update Jacket's app staged (jacket-system): into place before the GPU's modules load.
+[ "${1:-}" = start ] && [ -x /usr/local/bin/jacket-system ] && { /usr/local/bin/jacket-system apply || log "the system update did not apply"; }
 VENDOR=
 for d in /sys/bus/pci/devices/*; do
   case "$(cat "$d/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac

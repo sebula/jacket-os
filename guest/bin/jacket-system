@@ -1,0 +1,60 @@
+#!/bin/sh
+# jacket-system stage <system.tar.gz> | apply | version: the GPU machine's system (the kernel's modules, with Jacket's
+# NVIDIA modules among them, and libjacketreg.so) updated in place. The kernel and initrd themselves are files on the
+# Mac (the machine's folder), which Jacket's app swaps at the machine's next start; the same start applies what is
+# staged here. Nothing else on the machine changes: projects, apps, models, containers, the driver software.
+#
+#   stage <tar>  run by Jacket's app while the machine runs. Unpacks the update into /var/lib/jacket/system-next.
+#                A kernel other than the running one gets its modules in /lib/modules at once (a new folder: nothing
+#                running uses it, and the next boot needs it before this machine's services run).
+#   apply        run at boot (jacket-guest-boot.sh start, before the GPU's modules load): what is staged for the
+#                running kernel goes into place, and the old kernels' module folders go away.
+#   version      the system this machine runs (/var/lib/jacket/system-version), empty if unknown.
+#
+# The tar (jacket-os build.sh): SYSTEM (its version), modules/<kernel>/ (all of /lib/modules/<kernel>),
+# lib/libjacketreg.so.
+set -eu
+NEXT=/var/lib/jacket/system-next
+VERSION_FILE=/var/lib/jacket/system-version
+log() { echo "jacket-system: $*"; }
+
+case "${1:-}" in
+stage)
+  TAR=${2:?system.tar.gz}
+  rm -rf "$NEXT.tmp" && mkdir -p "$NEXT.tmp"
+  tar -xzf "$TAR" -C "$NEXT.tmp"
+  [ -s "$NEXT.tmp/SYSTEM" ] || { rm -rf "$NEXT.tmp"; log "not a system update: $TAR"; exit 1; }
+  K=$(ls "$NEXT.tmp/modules")
+  if [ "$K" != "$(uname -r)" ]; then
+    rm -rf "/lib/modules/$K.new" && cp -a "$NEXT.tmp/modules/$K" "/lib/modules/$K.new"
+    rm -rf "/lib/modules/$K" && mv "/lib/modules/$K.new" "/lib/modules/$K"
+    depmod "$K"
+  fi
+  rm -rf "$NEXT" && mv "$NEXT.tmp" "$NEXT"
+  log "staged $(cat "$NEXT/SYSTEM") (kernel $K): it applies at the next start"
+  ;;
+apply)
+  [ -d "$NEXT" ] || exit 0
+  K=$(ls "$NEXT/modules")
+  if [ "$K" != "$(uname -r)" ]; then log "staged for kernel $K, running $(uname -r): kept for later"; exit 0; fi
+  rm -rf "/lib/modules/$K.new" && cp -a "$NEXT/modules/$K" "/lib/modules/$K.new"
+  rm -rf "/lib/modules/$K" && mv "/lib/modules/$K.new" "/lib/modules/$K"
+  depmod "$K"
+  # As a new file renamed over the old (programs that have it loaded keep theirs).
+  if [ -f "$NEXT/lib/libjacketreg.so" ]; then
+    cp -p "$NEXT/lib/libjacketreg.so" /usr/local/lib/libjacketreg.so.new && mv -f /usr/local/lib/libjacketreg.so.new /usr/local/lib/libjacketreg.so
+  fi
+  for d in /lib/modules/*; do
+    [ "$(basename "$d")" = "$K" ] || rm -rf "$d"
+  done
+  cp "$NEXT/SYSTEM" "$VERSION_FILE"
+  rm -rf "$NEXT"
+  log "applied $(cat "$VERSION_FILE")"
+  ;;
+version)
+  cat "$VERSION_FILE" 2>/dev/null || true
+  ;;
+*)
+  echo "usage: jacket-system stage <system.tar.gz> | apply | version" >&2; exit 2
+  ;;
+esac
