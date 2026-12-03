@@ -223,6 +223,14 @@ def enter(folder, cmd, as_root=False):
     os.chown(py, user.pw_uid, user.pw_gid)
     bind(py, f"{root}{PY_PATH.format(pid=pid)}")
     stand_ins(pid)
+    # Its host name resolves (sudo asks for it).
+    try:
+        hosts = f"{root}/etc/hosts"
+        if "jacket" not in (open(hosts).read() if os.path.exists(hosts) else ""):
+            with open(hosts, "a") as f:
+                f.write("127.0.1.1 jacket\n")
+    except OSError:
+        pass
     # Its prompt says where the shell is (Ubuntu's own .bashrc sets one after /etc/profile.d's).
     rc = f"{root}/home/{user.pw_name}/.bashrc"
     try:
@@ -237,6 +245,9 @@ def enter(folder, cmd, as_root=False):
     except OSError:
         pass
     cwd = os.environ.get("JACKET_CWD") or os.getcwd()
+    state_folder = state(pid)["folder"]
+    venv, mac_venv = gpu_env(state_folder)                  # (read here: Jacket's files are not seen after the chroot)
+    venv_there = os.path.isdir(f"{venv}/bin")
     os.chroot(root)
     os.chdir(cwd if os.path.isdir(cwd) else (folder if os.path.isdir(folder) else "/"))
     env = {
@@ -250,6 +261,15 @@ def enter(folder, cmd, as_root=False):
         "UV_PYTHON_INSTALL_DIR": PY_PATH.format(pid=pid), "UV_PYTHON_PREFERENCE": "only-managed",
         "LD_LIBRARY_PATH": NV_INSIDE, "JACKET_PROJECT": folder,
     }
+    # The project's GPU environment first (python and pip by name), uv pointed at it; never a Mac one the caller had
+    # activated. Rust's Linux builds in a folder of their own (target/aarch64-unknown-linux-gnu), not the Mac's.
+    caller.pop("VIRTUAL_ENV", None)
+    if mac_venv:
+        env["UV_PROJECT_ENVIRONMENT"] = venv
+    if venv_there:
+        env["VIRTUAL_ENV"] = venv
+        env["PATH"] = f"{venv}/bin:" + env["PATH"]
+    env["CARGO_BUILD_TARGET"] = "aarch64-unknown-linux-gnu"
     if os.path.exists(f"{NV_INSIDE}/libjacketreg.so"):
         env["LD_PRELOAD"] = f"{NV_INSIDE}/libjacketreg.so"
         env["JACKET_WINDOW_NODE"] = "1"
@@ -257,6 +277,8 @@ def enter(folder, cmd, as_root=False):
         if k in os.environ:
             env[k] = os.environ[k]
     env = {**caller, **env}
+    if mac_venv:
+        cmd = guard_mac_venv(cmd, state_folder)
     if not cmd:
         cmd = ["/bin/bash", "-l"] if os.path.exists("/bin/bash") else ["/bin/sh", "-l"]
     if not as_root:
@@ -349,6 +371,10 @@ def tools(pid):
     for n in ("python", "python3", "pip", "pip3", "nvcc", "nvidia-smi", "cmake", "ninja"):
         if any(os.path.exists(f"{root}{d}/{n}") for d in ("/usr/bin", "/usr/local/cuda/bin")) or n in ("nvcc", "nvidia-smi"):
             names.add(n)
+    names |= system_commands(root) - baseline(pid, root)
+    env, _ = gpu_env(state(pid)["folder"])
+    if os.path.isdir(f"{env}/bin"):
+        names |= {"python", "python3", "pip", "pip3"}
     return sorted(names)
 
 
@@ -378,7 +404,7 @@ NOTABLE = {"torch": "PyTorch", "torchvision": "torchvision", "jax": "JAX", "jaxl
 def python_envs(folder):
     """The project's Python environments (.venv and the like): their Python, how many packages, the notable ones."""
     out = []
-    for name in (".venv", "venv", "env", ".env"):
+    for name in (".venv-jacket", ".venv", "venv", "env", ".env"):
         cfg = f"{folder}/{name}/pyvenv.cfg"
         if not os.path.isfile(cfg):
             continue
@@ -405,7 +431,8 @@ def python_envs(folder):
                         except OSError:
                             pass
                     notable.append(item)
-        out.append({"name": name, "python": conf.get("version_info") or conf.get("version") or "",
+        out.append({"name": name, "side": venv_side(f"{folder}/{name}"),
+                    "python": conf.get("version_info") or conf.get("version") or "",
                     "packages": packages, "notable": sorted(notable, key=lambda x: x["name"].lower())})
     return out
 
@@ -485,6 +512,94 @@ def info(folder):
     }))
 
 
+# A project's Python environment. A folder brought from the Mac may hold the Mac's .venv (its programs run on the Mac,
+# its packages built for macOS): it stays the Mac's, untouched, and the GPU's is .venv-jacket beside it. Otherwise the
+# GPU's is .venv, as everywhere.
+
+def venv_side(path):
+    """"gpu" for an environment made in a project's container, "mac" for one made on the Mac, None for none."""
+    if not os.path.isfile(f"{path}/pyvenv.cfg"):
+        return None
+    if os.path.lexists(f"{path}/lib64"):                     # venv and uv make it on Linux, never on macOS
+        return "gpu"
+    try:
+        if "/Volumes/Jacket/opt/jacket/projects/" in open(f"{path}/pyvenv.cfg", errors="replace").read():
+            return "gpu"
+    except OSError:
+        pass
+    return "mac"
+
+
+def gpu_env(folder):
+    """The project's GPU environment (it may not exist yet), and whether the Mac has its own .venv there."""
+    mac = venv_side(f"{folder}/.venv") == "mac"
+    return (f"{folder}/.venv-jacket" if mac else f"{folder}/.venv"), mac
+
+
+# Where the Mac has its own .venv: making an environment with no folder named makes .venv-jacket, and one aimed at
+# the Mac's .venv is refused (it would replace the Mac's packages with Linux ones).
+UV_VENV_VALUED = {"-p", "--python", "--prompt", "--index-url", "--extra-index-url", "-f", "--find-links", "--index",
+                  "--default-index", "--index-strategy", "--keyring-provider", "--exclude-newer", "--link-mode",
+                  "--cache-dir", "--directory", "--project", "--config-file", "--color"}
+
+
+def guard_mac_venv(cmd, folder):
+    if not cmd:
+        return cmd
+    name = os.path.basename(cmd[0])
+    if name == "uv" and cmd[1:2] == ["venv"]:
+        args, positional, skip = cmd[2:], [], False
+        for x in args:
+            if skip:
+                skip = False
+            elif x in UV_VENV_VALUED:
+                skip = True
+            elif not x.startswith("-"):
+                positional.append(x)
+        if not positional:
+            return cmd + [f"{folder}/.venv-jacket"]
+        targets = positional
+    elif re.fullmatch(r"python[\d.]*", name) and cmd[1:3] == ["-m", "venv"]:
+        targets = [x for x in cmd[3:] if not x.startswith("-")]
+    else:
+        return cmd
+    cwd = os.getcwd()
+    for t in targets:
+        if os.path.realpath(os.path.join(cwd, t)) == os.path.realpath(f"{folder}/.venv"):
+            print("jacket: .venv here is your Mac's environment, so it is left as it is. The GPU's is .venv-jacket.",
+                  file=sys.stderr)
+            sys.exit(1)
+    return cmd
+
+
+# Commands installed in a project's Linux after it was made (apt, make install, ...), found by comparing its system's
+# command folders with what they held then; the Mac's shims run them by name in the project.
+
+SYSTEM_BINS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+
+
+def system_commands(root):
+    names = set()
+    for d in SYSTEM_BINS:
+        try:
+            names |= set(os.listdir(root + d))
+        except OSError:
+            pass
+    return names
+
+
+def baseline(pid, root):
+    """The system's commands when the project was made (written then; for an older project, the first time asked)."""
+    path = f"{ROOT}/{pid}/baseline"
+    try:
+        return set(open(path).read().split())
+    except OSError:
+        names = system_commands(root)
+        with open(path, "w") as f:
+            f.write("\n".join(sorted(names)) + "\n")
+        return names
+
+
 # Making a project's container
 
 SETUP = r"""
@@ -527,6 +642,7 @@ def init(folder, base):
         r = subprocess.run([sys.executable, __file__, "enter", folder, "--root", "--", "/bin/sh", "-c", script])
         if r.returncode:
             raise RuntimeError(f"setting up failed ({r.returncode})")
+        baseline(pid, mount_root(pid))
     except Exception as e:
         remove(folder, quiet=True)
         die(str(e))
