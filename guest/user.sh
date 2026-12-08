@@ -13,11 +13,17 @@ install -d -m 700 -o "$NAME" -g "$GID_" "/home/$NAME/.ssh"
 install -m 600 -o "$NAME" -g "$GID_" "${KEYS:-/home/ubuntu/.ssh/authorized_keys}" "/home/$NAME/.ssh/authorized_keys"
 mkdir -p "$SHARE"
 # The Mac folder: virtio-fs (tag macfs, QEMU's virtio-fs-mac), or with SHAREFS=9p QEMU's 9p (tag macshare).
-sed -i "\| $SHARE |d" /etc/fstab
+# Written only when it changes, and systemd told then: an fstab newer than systemd's last reload makes every
+# later mount (each project command makes several) print a hint.
 if [ "${SHAREFS:-virtiofs}" = 9p ]; then
-  echo "macshare $SHARE 9p trans=virtio,version=9p2000.L,msize=4194304,cache=mmap,nofail,x-systemd.device-timeout=5 0 0" >> /etc/fstab
+  LINE="macshare $SHARE 9p trans=virtio,version=9p2000.L,msize=4194304,cache=mmap,nofail,x-systemd.device-timeout=5 0 0"
 else
-  echo "macfs $SHARE virtiofs nofail,x-systemd.device-timeout=5 0 0" >> /etc/fstab
+  LINE="macfs $SHARE virtiofs nofail,x-systemd.device-timeout=5 0 0"
+fi
+if ! grep -qxF "$LINE" /etc/fstab || [ "$(grep -c " $SHARE " /etc/fstab)" != 1 ]; then
+  sed -i "\| $SHARE |d" /etc/fstab
+  echo "$LINE" >> /etc/fstab
+  systemctl daemon-reload 2>/dev/null || true
 fi
 mountpoint -q "$SHARE" || mount "$SHARE" || true
 echo "user $NAME ($(id -u "$NAME"):$(id -g "$NAME")), $SHARE: $(mountpoint "$SHARE")"
