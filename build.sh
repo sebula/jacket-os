@@ -1,6 +1,6 @@
 #!/bin/sh
 # build.sh <out-dir>: builds Jacket's GPU machine: Debian minimal (arm64), Debian's cloud kernel, NVIDIA's open
-# kernel modules with Jacket's patch built for that kernel, and Jacket's guest tools. NVIDIA's driver software
+# kernel modules with Jacket's patches built for that kernel, and Jacket's guest tools. NVIDIA's driver software
 # (libcuda, nvidia-smi, GSP firmware) is not in the image: the user installs it from Jacket's app.
 #
 # Runs as root on arm64 Debian or Ubuntu with mmdebstrap, qemu-utils, e2fsprogs, curl and patch.
@@ -12,7 +12,7 @@
 #   system.tar.gz     the system update for machines made from an earlier image (guest/bin/jacket-system): the
 #                     kernel's modules (Jacket's NVIDIA modules among them) and libjacketreg.so; with vmlinuz,
 #                     initrd.img and machine.conf, Jacket's app updates such a machine in place at its next start
-#   nvidia/           NVIDIA's module source as fetched, and Jacket's patch (the modules' source; MIT/GPL-2.0)
+#   nvidia/           NVIDIA's module source as fetched, and Jacket's patches (the modules' source; MIT/GPL-2.0)
 # sources.sh <out-dir> then fetches the source of every Debian package in the image.
 #
 # SUITE (default trixie), MIRROR (default deb.debian.org; a snapshot.debian.org URL pins the packages),
@@ -63,15 +63,15 @@ say "build tools for kernel $KVER"
 mmdebstrap --mode=root --variant=buildd --include="linux-headers-$KVER,ca-certificates" \
   --components=main "$SUITE" "$W/build" "$MIRROR"
 
-say "NVIDIA open kernel modules $NV with Jacket's patch"
+say "NVIDIA open kernel modules $NV with Jacket's patches"
 mkdir -p "$OUT/nvidia"
 TAR=$OUT/nvidia/open-gpu-kernel-modules-$NV.tar.gz
 [ -s "$TAR" ] || curl -sfL -o "$TAR" "https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/$NV.tar.gz"
-cp "$HERE/nvidia/window-node.patch" "$OUT/nvidia/"
+cp "$HERE"/nvidia/*.patch "$OUT/nvidia/"
 mkdir -p "$W/build/src"
 tar -xzf "$TAR" -C "$W/build/src"
 NVSRC=/src/open-gpu-kernel-modules-$NV
-(cd "$W/build$NVSRC" && patch -p1 -s < "$HERE/nvidia/window-node.patch")
+for P in "$HERE"/nvidia/*.patch; do (cd "$W/build$NVSRC" && patch -p1 -s < "$P"); done
 cp "$HERE/guest/lib/jacket_reg.c" "$W/build/src/"
 inroot "$W/build" sh -c "cd $NVSRC && make -s -j$(nproc) modules KERNEL_UNAME=$KVER >/src/make.log 2>&1 \
   || { tail -40 /src/make.log; exit 1; }
@@ -101,7 +101,7 @@ cp -R "$HERE/image/files/." "$R/"
 
 # The system's version: the kernel, NVIDIA's modules, and Jacket's changes to them. A machine on another version is
 # updated (jacket-system) when Jacket's app carries this image.
-SYSTEM="$KVER/$NV/$(cat "$HERE/nvidia/window-node.patch" "$HERE/guest/lib/jacket_reg.c" | sha256sum | cut -c1-8)"
+SYSTEM="$KVER/$NV/$(cat "$HERE"/nvidia/*.patch "$HERE/guest/lib/jacket_reg.c" | sha256sum | cut -c1-8)"
 install -d "$R/var/lib/jacket"
 echo "$SYSTEM" > "$R/var/lib/jacket/system-version"
 
@@ -116,7 +116,7 @@ inroot "$R" apt-get clean
 rm -rf "$R"/var/lib/apt/lists/* "$R"/var/log/*.log "$R"/var/cache/debconf/*-old
 
 {
-  echo "suite $SUITE"; echo "mirror $MIRROR"; echo "kernel $KVER"; echo "nvidia-open-modules $NV (+ window-node.patch)"
+  echo "suite $SUITE"; echo "mirror $MIRROR"; echo "kernel $KVER"; echo "nvidia-open-modules $NV (+ $(cd "$HERE/nvidia" && ls *.patch | paste -sd, -))"
   echo; inroot "$R" dpkg-query -W -f '${binary:Package} ${Version} source=${source:Package} ${source:Version}\n'
 } > "$OUT/manifest.txt"
 unmount_all

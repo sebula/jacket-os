@@ -1,0 +1,16 @@
+--- a/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c	2026-12-08 10:47:11
++++ b/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c	2026-12-08 10:47:11
+@@ -7316,7 +7316,12 @@
+             pGpuInfo->sysmemLink = UVM_LINK_TYPE_PCIE;
+             status = getPCIELinkRateMBps(hClient, hSubDevice, &pGpuInfo->sysmemLinkRateMBps);
+             if (status != NV_OK)
+-                return status;
++            {
++                // Jacket: behind a virtual PCIe port the link's speed may be unknown (Blackwell reads it from
++                // config space). UVM only reports the rate, so go on without it.
++                pGpuInfo->sysmemLinkRateMBps = 0;
++                status = NV_OK;
++            }
+             break;
+         }
+         default:

@@ -19,6 +19,7 @@ image/
 nvidia/
   VERSION                NVIDIA's open-gpu-kernel-modules release the modules are built from
   window-node.patch      Jacket's patch: system memory for the card on the card-visible NUMA node
+  link-rate.patch        Jacket's patch: CUDA starts when the PCIe link's speed is unknown (RTX 50 behind QEMU's port)
 guest/                   Jacket's tools in the guest
   bin/                   jacket-run, jacket-inventory, jacket-cuda (CUDA toolkits side by side)
   boot/                  jacket-gpu.service, jacket-guest-boot.sh and one script per GPU vendor (vendors/)
@@ -47,6 +48,6 @@ boot.
 
 ## Licences
 
-Jacket's own files here: MIT (`LICENSE`). `nvidia/window-node.patch` changes NVIDIA's open kernel modules and is
+Jacket's own files here: MIT (`LICENSE`). `nvidia/*.patch` change NVIDIA's open kernel modules and are
 under their licence (MIT/GPL-2.0). The image holds Debian's packages, each under its own licence
 (`/usr/share/doc/*/copyright` in the image); every release publishes their source.
