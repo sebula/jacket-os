@@ -20,9 +20,10 @@ NODE=${1:-1}
 for unit in system.slice user.slice init.scope; do
   systemctl set-property "$unit" AllowedMemoryNodes=0
 done
-# The card's link locked at Gen3 when the driver loads (Gen4 held made the card fall off the bus; Gen3 x4 is
-# already more than Thunderbolt 4 carries). Needs the card behind jacket-root-port (Jacket's ROOTPORT=1).
-[ -f /etc/default/jacket-gpu ] || echo 'NV_EXTRA="NVreg_RegistryDwords=RMPcieLinkSpeed=0x80000025"' > /etc/default/jacket-gpu
+# The card's link locked at the speed it has when the driver loads, Gen2 to Gen4 allowed (Jacket holds it at the
+# most the card and the box can do, image/files/etc/default/jacket-gpu). Needs the card behind jacket-root-port
+# (Jacket's ROOTPORT=1).
+[ -f /etc/default/jacket-gpu ] || echo 'NV_EXTRA="NVreg_RegistryDwords=RMPcieLinkSpeed=0x80000015"' > /etc/default/jacket-gpu
 systemctl daemon-reload
 systemctl enable jacket-gpu.service
 echo "node $NODE is now kept for jacket-run programs:"

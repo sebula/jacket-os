@@ -1,3 +1,5 @@
-# The card's link locked at Gen3 when the driver loads (Gen4 made the card fall off the bus; Gen3 x4 is
-# already more than Thunderbolt 4 carries).
-NV_EXTRA="NVreg_RegistryDwords=RMPcieLinkSpeed=0x80000025"
+# The card's link locked at the speed it has when the driver loads (Gen2 to Gen4 allowed). Jacket holds the link
+# at the most the card and the eGPU box can both do, as it trained at power-up, before the driver loads: an
+# NVIDIA card otherwise lowers it when idle and raises it for work, and on a box's link one such change in about
+# fifty lost the card (RTX 5060, 2026-12-08).
+NV_EXTRA="NVreg_RegistryDwords=RMPcieLinkSpeed=0x80000015"
