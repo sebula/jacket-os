@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# jacket-memory: keeps this machine's file cache small, and has free memory handed back to the Mac in small blocks too,
-# so that what it does not use goes back to the Mac.
+# jacket-memory: keeps this machine's file cache small, has free memory handed back to the Mac in small blocks too,
+# so that what it does not use goes back to the Mac, and lets programs reserve more address space than it has.
 #
 # Linux keeps the files it has read in memory (models of several GB, libraries) until it needs the memory for
 # something else; it never counts that memory as free. On the Mac it is the GPU machine's (QEMU's), although macOS
@@ -22,7 +22,17 @@ try:
         f.write(os.environ.get("JACKET_REPORT_ORDER", "2"))
 except OSError:
     pass
-STEP = 512 << 20                                       # at most this much a time, so the machine never stalls on it
+
+# Address space asked for is not memory used: Windows programs (through Wine) and some engines reserve far more than
+# the machine has and touch only part of it. Linux's default rule refuses any single request larger than memory plus
+# swap: the Black Myth Wukong benchmark (Unreal Engine, Proton) asked for 54 GB of an 18 GB machine at start and
+# stopped with "Ran out of memory" (2026-12-09). Allowed here (overcommit 1); memory actually touched is still limited.
+try:
+    with open("/proc/sys/vm/overcommit_memory", "w") as f:
+        f.write(os.environ.get("JACKET_OVERCOMMIT", "1"))
+except OSError:
+    pass
+STEP =512 << 20                                       # at most this much a time, so the machine never stalls on it
 
 
 def stat():
