@@ -8,11 +8,10 @@
 #          window (node 1) after programs free it, and it is only given back under memory pressure, which the rest
 #          of the machine rarely has: a game then fails to allocate (NV_ERR_NO_MEMORY) with the window full of
 #          cached pages (1.76 GB held after Wukong's benchmark exited, 2026-12-09).
-#          RMInstLoc=0x01000001 (registry value; fields PTE and PDE = coherent system memory): each program's
-#          page tables for the card in system memory (the window), not in the card's memory. The driver otherwise
-#          writes one entry per page through the card's BAR, and a BAR access that is forwarded (TinyGPU: 42-64 us
-#          each) made every allocation slow: 64 MB of card memory 120 ms, 4 MB of system memory 76 ms; with the
-#          tables in system memory 2.1 and 1.5 ms (RTX 5060, 2026-12-10). A game allocates while it runs.
+#          Not set: RMInstLoc=0x01000001 (each program's page tables for the card in system memory, not written
+#          through the card's BAR). With a forwarded BAR (TinyGPU: 42-64 us per access) it made single allocations
+#          fast (64 MB of card memory 120 ms -> 2.1 ms), but Wukong's benchmark then froze for 3-17 s seven times
+#          in 107 s, where it had ~100 ms hitches without it (RTX 5060, 2026-12-10). Cause not found.
 # Sleep: the Mac's sleep cuts the card off, so Jacket suspends the driver first (jacket-sleep): its suspend file
 # (/proc/driver/nvidia/suspend, which needs NVreg_UseKernelSuspendNotifiers=0), with what is on the card saved to
 # /var/tmp and put back on resume (NVreg_PreserveVideoMemoryAllocations=1), so programs using the card go on.
@@ -39,8 +38,8 @@ case "$1" in
 start)
   if grep -q '^nvidia ' /proc/modules; then log "nvidia already loaded"; else
     SLEEP="NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp"
-    # The driver's registry values go in one option: Jacket's, then any in NV_EXTRA (JACKET_NV_DWORDS= for none).
-    DWORDS=${JACKET_NV_DWORDS-RMInstLoc=0x01000001}; EXTRA=
+    # The driver's registry values go in one option: JACKET_NV_DWORDS (none by default), then any in NV_EXTRA.
+    DWORDS=${JACKET_NV_DWORDS-}; EXTRA=
     for o in $NV_EXTRA; do
       case "$o" in NVreg_RegistryDwords=*) DWORDS="${DWORDS:+$DWORDS;}${o#NVreg_RegistryDwords=}" ;; *) EXTRA="$EXTRA $o" ;; esac
     done
