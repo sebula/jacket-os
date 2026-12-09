@@ -4,6 +4,9 @@
 # be at /usr/lib/jacket/fex (where the GPU machine binds it into those containers).
 # Once a week it looks for a new FEX release; when there is one it builds it and publishes it here as a release
 # named fex-<tag>-<revision>, which the GPU machine fetches when the first x86 program arrives (guest/bin/jacket-x86).
+# It carries FEX's Vulkan thunk too (HostThunks/, GuestThunks/, ThunksDB.json): with it turned on in a user's FEX
+# config, an x86 program's Vulkan calls go to the arm64 Vulkan loader and NVIDIA's arm64 driver instead of being
+# emulated. Off unless a config turns it on.
 name: FEX
 on:
   push:
@@ -27,8 +30,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       # This packaging's own revision, part of the release's name: raised when the same FEX release must be built
-      # again. (r1 was tuned for the build machine's processor and stopped with "illegal instruction" on a Mac.)
-      REV: r2
+      # again. (r1 was tuned for the build machine's processor and stopped with "illegal instruction" on a Mac;
+      # r3 adds the Vulkan thunk.)
+      REV: r3
     steps:
       - name: Which release
         id: which
@@ -43,15 +47,22 @@ jobs:
         if: steps.which.outputs.skip != '1'
         run: |
           sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q clang lld llvm clang-tools cmake ninja-build pkg-config patchelf zstd gcc-x86-64-linux-gnu
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q clang lld llvm clang-tools cmake ninja-build pkg-config patchelf zstd gcc-x86-64-linux-gnu \
+            g++-x86-64-linux-gnu libc6-dev-amd64-cross libclang-dev libvulkan-dev libx11-dev libxcb1-dev libwayland-dev libdrm-dev libxrandr-dev
       - name: Source
         if: steps.which.outputs.skip != '1'
         run: git clone -q --depth 1 --branch "${{ steps.which.outputs.tag }}" --recurse-submodules --shallow-submodules https://github.com/FEX-Emu/FEX.git src
       - name: Build
         if: steps.which.outputs.skip != '1'
         run: |
-          CC=clang CXX=clang++ cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_CCACHE=OFF -DTUNE_CPU=none   # any arm64 processor, not this machine's
-          ninja -C build FEX FEXServer
+          CC=clang CXX=clang++ cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_CCACHE=OFF -DTUNE_CPU=none -DBUILD_THUNKS=ON   # any arm64 processor, not this machine's
+          ninja -C build FEX FEXServer thunkgen vulkan-host-64
+          # The x86-64 half of the Vulkan thunk, configured as FEX's own guest-libs step does, but only this library
+          # (the other guest thunks need more x86 headers, e.g. ALSA's).
+          cmake -S src/ThunkLibs/GuestLibs -B build/Guest -G Ninja -DBITNESS=64 -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_CLANG_THUNKS=ON -DCMAKE_TOOLCHAIN_FILE="$PWD/src/Data/CMake/toolchain_x86_64.cmake" \
+            -DFEX_PROJECT_SOURCE_DIR="$PWD/src" -DGENERATOR_EXE="$PWD/build/Bin/thunkgen" -DX86_DEV_ROOTFS=/
+          ninja -C build/Guest vulkan-guest
       - name: Package
         if: steps.which.outputs.skip != '1'
         run: |
@@ -67,6 +78,12 @@ jobs:
             patchelf --remove-rpath fex/$b
             patchelf --force-rpath --set-rpath $at fex/$b
           done
+          # The Vulkan thunk: the arm64 half runs inside FEX (its libraries are FEX's own), the x86-64 half replaces
+          # the program's libvulkan.so.1 when a config turns the thunk on (ThunksDB.json says which files it stands for).
+          mkdir fex/HostThunks fex/GuestThunks
+          cp build/HostLibs_64/libvulkan-host.so fex/HostThunks/
+          cp build/Guest/libvulkan-guest.so fex/GuestThunks/
+          cp src/Data/ThunksDB.json fex/
           cp src/LICENSE fex/LICENSE
           echo "${{ steps.which.outputs.tag }}-$REV" > fex/VERSION
           ls -la fex
@@ -79,6 +96,9 @@ jobs:
           x86_64-linux-gnu-gcc -static -o hello hello.c
           out=$(/usr/lib/jacket/fex/FEX "$PWD/hello")
           echo "$out"; [ "$out" = "x86-64 program ran" ]
+          # The thunk's halves: arm64 and x86-64 (no card here to run it).
+          file fex/HostThunks/libvulkan-host.so | grep -q 'ARM aarch64'
+          file fex/GuestThunks/libvulkan-guest.so | grep -q 'x86-64'
       - name: Release
         if: steps.which.outputs.skip != '1'
         run: |
@@ -87,5 +107,5 @@ jobs:
           sha256sum fex-linux-arm64.tar.zst > fex-linux-arm64.tar.zst.sha256
           ls -la fex-linux-arm64.tar.zst
           gh release create "fex-$tag-$REV" --repo "$GITHUB_REPOSITORY" --latest=false --title "FEX $tag (arm64 Linux, for Jacket's GPU machine)" \
-            --notes "FEX $tag (MIT, FEX-Emu/FEX), built for arm64 Linux and packaged with the loader and libraries it needs, for use at /usr/lib/jacket/fex inside x86 containers handed over to Jacket's GPU machine." \
+            --notes "FEX $tag (MIT, FEX-Emu/FEX), built for arm64 Linux and packaged with the loader and libraries it needs, for use at /usr/lib/jacket/fex inside x86 containers handed over to Jacket's GPU machine. Includes FEX's Vulkan thunk (off unless a FEX config turns it on)." \
             fex-linux-arm64.tar.zst fex-linux-arm64.tar.zst.sha256
