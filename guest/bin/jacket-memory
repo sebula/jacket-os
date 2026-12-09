@@ -14,10 +14,12 @@ LIMIT = int(os.environ.get("JACKET_CACHE_MB", "1024")) << 20
 
 # Free memory goes back to the Mac in blocks the kernel reports (virtio-balloon's free page reporting); by default
 # only blocks of 2 MB and more (order 9), so free memory in smaller pieces stayed with the machine: 4 GB of its free
-# 13.8 GB (2026-12-02). From 128 KB (order 5): QEMU's charge on the Mac went from 16 GB to 11 GB.
+# 13.8 GB (2026-12-02). From 128 KB (order 5): QEMU's charge on the Mac went from 16 GB to 11 GB. From 16 KB (order 2),
+# the Mac's page size and so the smallest block it can take back: 19.1 to 16.2 GB within a minute, with Steam and Dota 2
+# running (2026-12-09); about 20 reports every 30 s. Smaller blocks (order 0, 1) cannot go back.
 try:
     with open("/sys/module/page_reporting/parameters/page_reporting_order", "w") as f:
-        f.write(os.environ.get("JACKET_REPORT_ORDER", "5"))
+        f.write(os.environ.get("JACKET_REPORT_ORDER", "2"))
 except OSError:
     pass
 STEP = 512 << 20                                       # at most this much a time, so the machine never stalls on it
