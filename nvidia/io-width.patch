@@ -1,0 +1,96 @@
+--- a/kernel-open/nvidia/os-interface.c
++++ b/kernel-open/nvidia/os-interface.c
+@@ -478,6 +478,63 @@
+     return ret;
+ }
+ 
++#if defined(NVCPU_AARCH64)
++/*
++ * Jacket: copies to, from and fills of device memory with the widest access the addresses allow. The kernel's
++ * memcpy_toio(), memcpy_fromio() and memset_io() use single bytes for anything under 8 bytes or not 8-byte
++ * aligned, so a 4-byte write (half a page table entry) is four accesses. On a card whose BARs are forwarded each
++ * access leaves the guest; this makes it one.
++ */
++static void jacket_copy_toio(volatile void __iomem *to, const void *from, size_t n)
++{
++    while (n) {
++        unsigned long a = (unsigned long)to;
++        if (n >= 8 && !(a & 7)) { __raw_writeq(({ u64 x_; memcpy(&x_, from, sizeof x_); x_; }), to); to += 8; from += 8; n -= 8; }
++        else if (n >= 4 && !(a & 3)) { __raw_writel(({ u32 x_; memcpy(&x_, from, sizeof x_); x_; }), to); to += 4; from += 4; n -= 4; }
++        else if (n >= 2 && !(a & 1)) { __raw_writew(({ u16 x_; memcpy(&x_, from, sizeof x_); x_; }), to); to += 2; from += 2; n -= 2; }
++        else { __raw_writeb(*(const u8 *)from, to); to++; from++; n--; }
++    }
++}
++
++static void jacket_copy_fromio(void *to, const volatile void __iomem *from, size_t n)
++{
++    while (n) {
++        unsigned long a = (unsigned long)from;
++        if (n >= 8 && !(a & 7)) { { u64 x_ = __raw_readq(from); memcpy(to, &x_, sizeof x_); } to += 8; from += 8; n -= 8; }
++        else if (n >= 4 && !(a & 3)) { { u32 x_ = __raw_readl(from); memcpy(to, &x_, sizeof x_); } to += 4; from += 4; n -= 4; }
++        else if (n >= 2 && !(a & 1)) { { u16 x_ = __raw_readw(from); memcpy(to, &x_, sizeof x_); } to += 2; from += 2; n -= 2; }
++        else { *(u8 *)to = __raw_readb(from); to++; from++; n--; }
++    }
++}
++
++/* Either side may be device memory (both addresses are vmalloc ones): the widest access both are aligned for. */
++static void *jacket_copy_io(void *dstp, const void *srcp, size_t n)
++{
++    volatile u8 *to = dstp;
++    const volatile u8 *from = srcp;
++    while (n) {
++        unsigned long a = (unsigned long)to | (unsigned long)from;
++        if (n >= 8 && !(a & 7)) { *(volatile u64 *)to = *(const volatile u64 *)from; to += 8; from += 8; n -= 8; }
++        else if (n >= 4 && !(a & 3)) { *(volatile u32 *)to = *(const volatile u32 *)from; to += 4; from += 4; n -= 4; }
++        else if (n >= 2 && !(a & 1)) { *(volatile u16 *)to = *(const volatile u16 *)from; to += 2; from += 2; n -= 2; }
++        else { *to = *from; to++; from++; n--; }
++    }
++    return dstp;
++}
++
++static void jacket_set_io(volatile void __iomem *to, int c, size_t n)
++{
++    u64 v = (u8)c * 0x0101010101010101ULL;
++    while (n) {
++        unsigned long a = (unsigned long)to;
++        if (n >= 8 && !(a & 7)) { __raw_writeq(v, to); to += 8; n -= 8; }
++        else if (n >= 4 && !(a & 3)) { __raw_writel((u32)v, to); to += 4; n -= 4; }
++        else if (n >= 2 && !(a & 1)) { __raw_writew((u16)v, to); to += 2; n -= 2; }
++        else { __raw_writeb((u8)v, to); to++; n--; }
++    }
++}
++#endif
++
+ void *NV_API_CALL os_mem_copy(
+     void       *dst,
+     const void *src,
+@@ -494,17 +551,17 @@
+      */
+     if (is_vmalloc_addr(dst) && !is_vmalloc_addr(src))
+     {
+-        memcpy_toio(dst, src, length);
++        jacket_copy_toio(dst, src, length);
+         return dst;
+     }
+     else if (!is_vmalloc_addr(dst) && is_vmalloc_addr(src))
+     {
+-        memcpy_fromio(dst, src, length);
++        jacket_copy_fromio(dst, src, length);
+         return dst;
+     }
+     else if (is_vmalloc_addr(dst) && is_vmalloc_addr(src))
+     {
+-        return os_mem_copy_custom(dst, src, length);
++        return jacket_copy_io(dst, src, length);
+     }
+     else
+ #endif
+@@ -563,7 +620,7 @@
+      */
+     if (is_vmalloc_addr(dst))
+     {
+-        memset_io(dst, (int)c, length);
++        jacket_set_io(dst, (int)c, length);
+         return dst;
+     }
+     else
