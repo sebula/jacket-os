@@ -1,7 +1,7 @@
 # Jacket OS
 
 The Linux machine that Jacket runs on a Mac to give it an external GPU: Debian minimal for
-arm64, Debian's cloud kernel, NVIDIA's open kernel modules with Jacket's patch built for that kernel, and Jacket's
+arm64, Debian's arm64 kernel (with DRM, for the card's display driver), NVIDIA's open kernel modules with Jacket's patch built for that kernel, and Jacket's
 guest tools. Jacket's app ships this image and starts it with Jacket's QEMU
 ([jacket-qemu](https://github.com/sebula/jacket-qemu)).
 

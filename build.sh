@@ -1,5 +1,5 @@
 #!/bin/sh
-# build.sh <out-dir>: builds Jacket's GPU machine: Debian minimal (arm64), Debian's cloud kernel, NVIDIA's open
+# build.sh <out-dir>: builds Jacket's GPU machine: Debian minimal (arm64), Debian's arm64 kernel, NVIDIA's open
 # kernel modules with Jacket's patches built for that kernel, and Jacket's guest tools. NVIDIA's driver software
 # (libcuda, nvidia-smi, GSP firmware) is not in the image: the user installs it from Jacket's app.
 #
@@ -83,6 +83,10 @@ mkdir -p "$D"
 for m in "$W/build$NVSRC"/kernel-open/*.ko; do
   strip --strip-debug -o "$D/$(basename "$m")" "$m"
 done
+# Debian's arm64 kernel (not the cloud one: that has no DRM, which the card's display driver, nvidia-drm, and a
+# Wayland compositor on the card need) carries nouveau, which would take the card before NVIDIA's driver does.
+# Removed from the modules, so a machine updated in place (system.tar.gz) has none either.
+rm -rf "$R/lib/modules/$KVER/kernel/drivers/gpu/drm/nouveau"
 inroot "$R" depmod "$KVER"
 
 say "Jacket's guest tools"

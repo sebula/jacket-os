@@ -1,6 +1,6 @@
 # Debian packages in the image, on top of mmdebstrap's minbase variant.
 # Boot and services
-linux-image-cloud-arm64
+linux-image-arm64
 initramfs-tools
 systemd-sysv
 udev

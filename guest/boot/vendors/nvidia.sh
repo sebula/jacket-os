@@ -36,6 +36,9 @@ start)
   # uvm_jacket_window_node: UVM's own CPU pages (managed memory) on the card-visible node too.
   grep -q '^nvidia_uvm ' /proc/modules ||
     load nvidia-uvm uvm_jacket_window_node=${JACKET_WINDOW_NODE:-1} || { log "nvidia-uvm failed to load"; exit 1; }
+  # nvidia-drm with mode setting: the card's DRM device (/dev/dri/renderD128), for a Wayland compositor and
+  # programs drawing on the card (EGL/GBM). Nothing is shown on a monitor by it.
+  grep -q '^nvidia_drm ' /proc/modules || load nvidia-drm modeset=1 fbdev=0 || log "nvidia-drm failed to load: no DRM device"
   major() { awk -v n="$1" '$2 == n { print $1 }' /proc/devices; }
   M=$(major nvidia); U=$(major nvidia-uvm)
   [ -e /dev/nvidiactl ] || mknod -m 666 /dev/nvidiactl c "$M" 255
@@ -46,6 +49,9 @@ start)
   else log "kernel driver loaded; NVIDIA's driver software is not installed yet"; fi
   ;;
 stop)
+  # nvidia-drm and nvidia-modeset hold nvidia: they go first, or nvidia stays and GSP keeps running.
+  grep -q '^nvidia_drm ' /proc/modules && rmmod nvidia_drm
+  grep -q '^nvidia_modeset ' /proc/modules && rmmod nvidia_modeset
   grep -q '^nvidia_uvm ' /proc/modules && rmmod nvidia_uvm
   grep -q '^nvidia ' /proc/modules && { rmmod nvidia && log "nvidia unloaded, GSP shut down" || log "nvidia did not unload (in use?)"; }
   exit 0
