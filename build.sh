@@ -83,6 +83,14 @@ mkdir -p "$D"
 for m in "$W/build$NVSRC"/kernel-open/*.ko; do
   strip --strip-debug -o "$D/$(basename "$m")" "$m"
 done
+# jacket_naa (guest/modules/jacket-naa, GPL-2.0): no alignment faults for ordered loads and stores that cross 16
+# bytes, which x86 emulation (FEX) uses for every x86 memory access. Loaded at boot.
+cp -r "$HERE/guest/modules/jacket-naa" "$W/build/src/"
+inroot "$W/build" sh -c "make -s -C /lib/modules/$KVER/build M=/src/jacket-naa modules >/src/naa.log 2>&1 \
+  || { tail -20 /src/naa.log; exit 1; }"
+mkdir -p "$R/lib/modules/$KVER/updates/jacket" "$R/etc/modules-load.d"
+strip --strip-debug -o "$R/lib/modules/$KVER/updates/jacket/jacket_naa.ko" "$W/build/src/jacket-naa/jacket_naa.ko"
+echo jacket_naa > "$R/etc/modules-load.d/jacket-naa.conf"
 # Debian's arm64 kernel (not the cloud one: that has no DRM, which the card's display driver, nvidia-drm, and a
 # Wayland compositor on the card need) carries nouveau, which would take the card before NVIDIA's driver does.
 # Removed from the modules, so a machine updated in place (system.tar.gz) has none either.
