@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# jacket-space: this machine's free disk space, as programs see it, is no more than what the Mac really has.
+#
+# The machine's disk is a file on the Mac that grows as the machine writes (and shrinks as it frees, the disk being
+# mounted with discard). Its size (251 GB) is fixed when it is made, so programs in the machine saw that disk's free
+# space, not the Mac's: Steam saw 82 GB free while the Mac had 1.1 GB left, filled it, and the machine stalled
+# (2026-12-09). Every 30 s, the root file system's reserved blocks (ext4, which applies them to every user but root,
+# and takes a change at once) are set so that the space free for users is the smaller of the disk's own and the
+# Mac's free space less a margin (JACKET_SPACE_MARGIN_GB, default 5) for the Mac itself. The Mac's free space is read
+# through the folder shared from it (/Users, virtiofs), on the same drive as the machine's disk file. The reserve the
+# file system had first (/var/lib/jacket/space-base) is the least it gets, and comes back when /Users is not there.
+import os, subprocess, time
+
+MARGIN = int(os.environ.get("JACKET_SPACE_MARGIN_GB", "5")) << 30
+MAC = os.environ.get("JACKET_SPACE_MAC_PATH", "/Users")
+BASE_FILE = "/var/lib/jacket/space-base"
+STEP = 256 << 20                                   # changes smaller than this are left alone (each one writes the superblock)
+
+
+def root_device():
+    with open("/proc/mounts") as f:
+        for line in f:
+            dev, at, kind = line.split()[:3]
+            if at == "/" and kind == "ext4":
+                return dev
+    return None
+
+
+def mac_mounted():
+    with open("/proc/mounts") as f:
+        return any(line.split()[1] == MAC and line.split()[2] in ("virtiofs", "9p", "nfs", "nfs4") for line in f)
+
+
+def set_reserve(dev, blocks):
+    subprocess.run(["tune2fs", "-r", str(blocks), dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reserve_setting(dev):
+    """The reserved block count as set (statvfs also counts a little of ext4's own, for its metadata)."""
+    out = subprocess.run(["tune2fs", "-l", dev], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("Reserved block count:"):
+            return int(line.split(":")[1])
+    raise RuntimeError("no reserved block count")
+
+
+dev = root_device()
+if dev is None:
+    raise SystemExit(0)                            # not ext4 on /: nothing to do
+
+reserved_now = reserve_setting(dev)
+try:
+    with open(BASE_FILE) as f:
+        base = int(f.read())
+except (OSError, ValueError):
+    base = reserved_now
+    os.makedirs(os.path.dirname(BASE_FILE), exist_ok=True)
+    with open(BASE_FILE, "w") as f:
+        f.write(str(base))
+
+while True:
+    try:
+        r = os.statvfs("/")
+        bs = r.f_frsize
+        own = (r.f_bfree - r.f_bavail) - reserve_setting(dev)    # ext4's own, beyond the setting
+        reserved = r.f_bfree - r.f_bavail - own
+        want = base
+        if mac_mounted():
+            m = os.statvfs(MAC)
+            allowed = max(0, m.f_bavail * m.f_frsize - MARGIN) // bs
+            want = max(base, r.f_bfree - own - allowed)
+        want = min(want, r.f_blocks)
+        if abs(want - reserved) * bs >= STEP:
+            set_reserve(dev, want)
+    except Exception:
+        pass
+    time.sleep(30)

@@ -1,0 +1,13 @@
+# Jacket: the machine's free disk space, as programs see it, no more than the Mac's (guest/bin/jacket-space).
+[Unit]
+Description=Jacket: free disk space no more than the Mac's
+After=local-fs.target remote-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/jacket-space
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
