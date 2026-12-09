@@ -4,6 +4,10 @@
 #   start: if the forwarded card is there, load nvidia.ko (NVreg_EnableMSI=0 jacket_window_node=1, and the sleep
 #          options below) and nvidia-uvm.ko, and make the /dev/nvidia* nodes. Does nothing when the card is absent
 #          or the driver already loaded.
+#          NVreg_EnableSystemMemoryPools=0: the driver's cache of freed system pages would keep the card's ~2 GB
+#          window (node 1) after programs free it, and it is only given back under memory pressure, which the rest
+#          of the machine rarely has: a game then fails to allocate (NV_ERR_NO_MEMORY) with the window full of
+#          cached pages (1.76 GB held after Wukong's benchmark exited, 2026-12-09).
 # Sleep: the Mac's sleep cuts the card off, so Jacket suspends the driver first (jacket-sleep): its suspend file
 # (/proc/driver/nvidia/suspend, which needs NVreg_UseKernelSuspendNotifiers=0), with what is on the card saved to
 # /var/tmp and put back on resume (NVreg_PreserveVideoMemoryAllocations=1), so programs using the card go on.
@@ -30,8 +34,8 @@ case "$1" in
 start)
   if grep -q '^nvidia ' /proc/modules; then log "nvidia already loaded"; else
     SLEEP="NVreg_UseKernelSuspendNotifiers=0 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp"
-    log "loading nvidia NVreg_EnableMSI=0 jacket_window_node=1 $SLEEP $NV_EXTRA"
-    load nvidia NVreg_EnableMSI=0 jacket_window_node=1 $SLEEP $NV_EXTRA || { log "nvidia failed to load"; exit 1; }
+    log "loading nvidia NVreg_EnableMSI=0 NVreg_EnableSystemMemoryPools=0 jacket_window_node=1 $SLEEP $NV_EXTRA"
+    load nvidia NVreg_EnableMSI=0 NVreg_EnableSystemMemoryPools=0 jacket_window_node=1 $SLEEP $NV_EXTRA || { log "nvidia failed to load"; exit 1; }
   fi
   # uvm_jacket_window_node: UVM's own CPU pages (managed memory) on the card-visible node too.
   grep -q '^nvidia_uvm ' /proc/modules ||
