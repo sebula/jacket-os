@@ -45,6 +45,9 @@ start)
   [ -e /dev/nvidia0 ] || mknod -m 666 /dev/nvidia0 c "$M" 0
   [ -e /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$U" 0
   [ -e /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$U" 1
+  # NVIDIA's Vulkan and EGL need nvidia-modeset's node to show pictures in windows (otherwise Vulkan swapchains
+  # fail on X and Wayland: VK_ERROR_UNKNOWN); the driver cannot make it itself without root.
+  grep -q '^nvidia_modeset ' /proc/modules && { [ -e /dev/nvidia-modeset ] || mknod -m 666 /dev/nvidia-modeset c "$M" 254; }
   if command -v nvidia-smi >/dev/null; then log "ready: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1)"
   else log "kernel driver loaded; NVIDIA's driver software is not installed yet"; fi
   ;;
