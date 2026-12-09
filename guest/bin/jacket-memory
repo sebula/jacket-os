@@ -32,6 +32,15 @@ try:
         f.write(os.environ.get("JACKET_OVERCOMMIT", "1"))
 except OSError:
     pass
+
+# How many separate mappings a program may have. Linux's default is 65530; SteamOS sets 2147483642, as large games
+# (Unreal Engine, anti-tamper wrappers) can need many more, and Proton warns "Low /proc/sys/vm/max_map_count: 65530
+# will prevent some games from working" (Redfall, 2026-12-09). Set as SteamOS does.
+try:
+    with open("/proc/sys/vm/max_map_count", "w") as f:
+        f.write(os.environ.get("JACKET_MAX_MAP_COUNT", "2147483642"))
+except OSError:
+    pass
 STEP =512 << 20                                       # at most this much a time, so the machine never stalls on it
 
 
