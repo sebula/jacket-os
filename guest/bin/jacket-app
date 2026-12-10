@@ -28,7 +28,7 @@
 # in /var/lib/jacket-apps/<id>, which is all the app takes here. It gets the card, the Mac folders its plugin
 # names (at the same paths; "home": the Mac user's whole home, for the backend of a Mac app that reaches all of it
 # itself), and this machine's network; it runs as the Mac user's twin, who may use sudo in it.
-import glob, json, os, pwd, re, shutil, subprocess, sys
+import glob, json, os, pwd, re, shutil, subprocess, sys, time
 
 APPS = "/var/lib/jacket-apps"
 RUN = "/run/jacket-apps"
@@ -508,12 +508,35 @@ def cmd_log(app_id, lines):
     sys.stdout.write(r.stdout)
 
 
+SIZE_CACHE = "/run/jacket-apps/sizes.json"
+SIZE_MAX_AGE = 600
+
+
 def size(path):
-    r = subprocess.run(["du", "-sxb", path], capture_output=True, text=True)
+    # Jacket asks for the list every few seconds; du over an app's folder (Steam's holds whole games) cost half a CPU
+    # without a break and took the kernel from a game. Measured at most every 10 minutes, at the lowest priority.
     try:
-        return int(r.stdout.split()[0])
+        with open(SIZE_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(path)
+    if hit and time.time() - hit[0] < SIZE_MAX_AGE:
+        return hit[1]
+    r = subprocess.run(["nice", "-n", "19", "ionice", "-c", "3", "du", "-sxb", path], capture_output=True, text=True)
+    try:
+        n = int(r.stdout.split()[0])
     except (IndexError, ValueError):
-        return 0
+        return hit[1] if hit else 0
+    cache[path] = [time.time(), n]
+    try:
+        os.makedirs(os.path.dirname(SIZE_CACHE), exist_ok=True)
+        with open(SIZE_CACHE + ".tmp", "w") as f:
+            json.dump(cache, f)
+        os.replace(SIZE_CACHE + ".tmp", SIZE_CACHE)
+    except OSError:
+        pass
+    return n
 
 
 def cmd_list():
