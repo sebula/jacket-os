@@ -13,6 +13,10 @@
  * policy is bound to the window node, so memory the drivers allocate for the program in that call
  * (nvidia-uvm's own buffers, for one) lands there too; the thread's policy is restored afterwards.
  *
+ * Not in Chromium's child processes (an argument --type=…: the zygote and what it forks, the GPU process; Steam's
+ * interface, CEF): their seccomp filter kills the process at the first memory-policy call (get_mempolicy), so
+ * there every ioctl goes straight to the driver. Their drawing registers no memory that needs the window node.
+ *
  * Environment: JACKET_WINDOW_NODE (default 1), JACKET_REG_LOG=1 to print each move, 2 every NVIDIA ioctl.
  * Build in the guest (headers: NVIDIA's, MIT, from open-gpu-kernel-modules 615.78.08):
  *   gcc -O2 -shared -fPIC -I<src/common/sdk/nvidia/inc> -I<src/nvidia/arch/nvalloc/unix/include>
@@ -120,12 +124,28 @@ static void inspect(unsigned nr, void *arg)
     }
 }
 
+/* Whether this process is one of Chromium's children: read at load, before their sandbox starts (see the top). */
+static int sandboxed_gpu;
+__attribute__((constructor)) static void which_process(void)
+{
+    char buf[4096];
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    if (!f) return;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    for (size_t i = 0; i < n; i += strlen(buf + i) + 1) {
+        buf[n] = 0;
+        if (!strncmp(buf + i, "--type=", 7)) { sandboxed_gpu = 1; return; }
+    }
+}
+
 int ioctl(int fd, unsigned long req, ...)
 {
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    if (sandboxed_gpu) return real_ioctl(fd, req, arg);
     setup();
     if (!is_nvidia_fd(fd)) return real_ioctl(fd, req, arg);
     /* Bind this thread to the window node for the call; restore its policy after (set/get_mempolicy). */
