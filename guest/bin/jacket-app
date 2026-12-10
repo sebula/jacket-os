@@ -272,6 +272,7 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=
             except OSError:
                 continue
             if ids == ("0x1af4", "0x1110") and os.path.exists(f"{dev}/resource2_wc"):
+                os.chown(f"{dev}/resource2_wc", user.pw_uid, user.pw_gid)    # root's only at boot
                 mounts.append({"destination": f"/run/jacket-app/windows", "type": "bind", "source": f"{dev}/resource2_wc",
                                "options": ["bind"]})
                 env["JACKET_WINDOWS"] = "/run/jacket-app/windows"
