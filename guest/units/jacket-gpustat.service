@@ -1,0 +1,12 @@
+# Jacket: the card's live numbers for Jacket's GPU pane, in place of nvidia-smi (guest/lib/jacket_gpustat.c).
+[Unit]
+Description=Jacket: the card's live numbers for the GPU pane
+
+[Service]
+ExecStart=/usr/local/bin/jacket-gpustat
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
