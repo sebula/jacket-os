@@ -259,6 +259,23 @@ def prepare(app_id, folder, manifest, mac, args, settings, version=None, launch=
                 continue
             devices.append({"path": f"/dev/{d}", "type": "c", "major": os.major(st.st_rdev), "minor": os.minor(st.st_rdev),
                             "fileMode": 0o666, "uid": 0, "gid": 0})
+    # container.display (a plugin that shows windows on the Mac, Steam): the card's DRM nodes, for the compositor
+    # and Xwayland, and Jacket's window memory (the jacket-shm device, 1af4:1110, BAR 2) to write pictures to.
+    if gpu and manifest.get("container", {}).get("display"):
+        for d in sorted(glob.glob("/dev/dri/card*") + glob.glob("/dev/dri/renderD*")):
+            st = os.stat(d)
+            devices.append({"path": d, "type": "c", "major": os.major(st.st_rdev), "minor": os.minor(st.st_rdev),
+                            "fileMode": 0o666, "uid": 0, "gid": 0})
+        for dev in glob.glob("/sys/bus/pci/devices/*"):
+            try:
+                ids = (open(f"{dev}/vendor").read().strip(), open(f"{dev}/device").read().strip())
+            except OSError:
+                continue
+            if ids == ("0x1af4", "0x1110") and os.path.exists(f"{dev}/resource2_wc"):
+                mounts.append({"destination": f"/run/jacket-app/windows", "type": "bind", "source": f"{dev}/resource2_wc",
+                               "options": ["bind"]})
+                env["JACKET_WINDOWS"] = "/run/jacket-app/windows"
+                break
     groups = [g for g in os.getgrouplist(user.pw_name, user.pw_gid)]
     config = {
         "ociVersion": "1.0.2",
