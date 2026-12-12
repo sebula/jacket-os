@@ -91,6 +91,13 @@ inroot "$W/build" sh -c "make -s -C /lib/modules/$KVER/build M=/src/jacket-naa m
 mkdir -p "$R/lib/modules/$KVER/updates/jacket" "$R/etc/modules-load.d"
 strip --strip-debug -o "$R/lib/modules/$KVER/updates/jacket/jacket_naa.ko" "$W/build/src/jacket-naa/jacket_naa.ko"
 echo jacket_naa > "$R/etc/modules-load.d/jacket-naa.conf"
+# jacket_idlepoll (guest/modules/jacket-idlepoll, GPL-2.0): idle CPUs poll 100 us before halting, as a halted
+# virtual CPU is slow to wake. Loaded at boot.
+cp -r "$HERE/guest/modules/jacket-idlepoll" "$W/build/src/"
+inroot "$W/build" sh -c "make -s -C /lib/modules/$KVER/build M=/src/jacket-idlepoll modules >/src/idlepoll.log 2>&1 \
+  || { tail -20 /src/idlepoll.log; exit 1; }"
+strip --strip-debug -o "$R/lib/modules/$KVER/updates/jacket/jacket_idlepoll.ko" "$W/build/src/jacket-idlepoll/jacket_idlepoll.ko"
+echo jacket_idlepoll > "$R/etc/modules-load.d/jacket-idlepoll.conf"
 # Debian's arm64 kernel (not the cloud one: that has no DRM, which the card's display driver, nvidia-drm, and a
 # Wayland compositor on the card need) carries nouveau, which would take the card before NVIDIA's driver does.
 # Removed from the modules, so a machine updated in place (system.tar.gz) has none either.
