@@ -48,8 +48,17 @@ start)
     load nvidia $OPTS || { log "nvidia failed to load"; exit 1; }
   fi
   # uvm_jacket_window_node: UVM's own CPU pages (managed memory) on the card-visible node too.
+  UNODE=${JACKET_WINDOW_NODE:-1}
+  P=/sys/module/nvidia_uvm/parameters/uvm_jacket_window_node
   grep -q '^nvidia_uvm ' /proc/modules ||
-    load nvidia-uvm uvm_jacket_window_node=${JACKET_WINDOW_NODE:-1} || { log "nvidia-uvm failed to load"; exit 1; }
+    load nvidia-uvm uvm_jacket_window_node=$UNODE || { log "nvidia-uvm failed to load"; exit 1; }
+  # At boot the first load, given the option, came up without it (-1; cause not known), and managed memory failed
+  # ("DMA addr ... overflow, bus limit fbffffff"); loaded again it has it (2026-12-12). Unused yet: load it again.
+  if [ "$(cat "$P" 2>/dev/null)" != "$UNODE" ]; then
+    log "nvidia-uvm: window node $(cat "$P" 2>/dev/null) after loading, loading it again"
+    rmmod nvidia_uvm && load nvidia-uvm uvm_jacket_window_node=$UNODE
+    [ "$(cat "$P" 2>/dev/null)" = "$UNODE" ] || log "nvidia-uvm: still without the window node: managed memory will fail"
+  fi
   # nvidia-drm with mode setting: the card's DRM device (/dev/dri/renderD128), for a Wayland compositor and
   # programs drawing on the card (EGL/GBM). Nothing is shown on a monitor by it.
   grep -q '^nvidia_drm ' /proc/modules || load nvidia-drm modeset=1 fbdev=0 || log "nvidia-drm failed to load: no DRM device"
