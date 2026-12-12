@@ -91,8 +91,8 @@ inroot "$W/build" sh -c "make -s -C /lib/modules/$KVER/build M=/src/jacket-naa m
 mkdir -p "$R/lib/modules/$KVER/updates/jacket" "$R/etc/modules-load.d"
 strip --strip-debug -o "$R/lib/modules/$KVER/updates/jacket/jacket_naa.ko" "$W/build/src/jacket-naa/jacket_naa.ko"
 echo jacket_naa > "$R/etc/modules-load.d/jacket-naa.conf"
-# jacket_idlepoll (guest/modules/jacket-idlepoll, GPL-2.0): idle CPUs poll 100 us before halting, as a halted
-# virtual CPU is slow to wake. Loaded at boot.
+# jacket_idlepoll (guest/modules/jacket-idlepoll, GPL-2.0): idle CPUs poll before halting (adaptive, up to 200 us,
+# only on CPUs woken soon after they halt), as a halted virtual CPU is slow to wake. Loaded at boot.
 cp -r "$HERE/guest/modules/jacket-idlepoll" "$W/build/src/"
 inroot "$W/build" sh -c "make -s -C /lib/modules/$KVER/build M=/src/jacket-idlepoll modules >/src/idlepoll.log 2>&1 \
   || { tail -20 /src/idlepoll.log; exit 1; }"
