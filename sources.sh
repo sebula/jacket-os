@@ -11,7 +11,7 @@ SUITE=$(sed -n 's/^suite //p' "$M"); MIRROR=$(sed -n 's/^mirror //p' "$M")
 W=$OUT/srcwork
 rm -rf "$W" && mkdir -p "$OUT/sources"
 mmdebstrap --mode=root --variant=apt --components=main \
-  --setup-hook='echo "deb-src '"$MIRROR $SUITE"' main" >> "$1/etc/apt/sources.list"' \
+  --setup-hook='echo "deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] '"$MIRROR $SUITE"' main" >> "$1/etc/apt/sources.list"' \
   "$SUITE" "$W" "$MIRROR"
 mount -t proc proc "$W/proc"; trap 'umount "$W/proc" 2>/dev/null || true' EXIT
 mkdir -p "$W/sources"
