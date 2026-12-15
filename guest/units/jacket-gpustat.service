@@ -1,6 +1,8 @@
 # Jacket: the card's live numbers for Jacket's GPU pane, in place of nvidia-smi (guest/lib/jacket_gpustat.c).
 [Unit]
 Description=Jacket: the card's live numbers for the GPU pane
+# After the driver is loaded with Jacket's options (NVIDIA's library would load it itself, without them).
+After=jacket-gpu.service
 
 [Service]
 ExecStart=/usr/local/bin/jacket-gpustat

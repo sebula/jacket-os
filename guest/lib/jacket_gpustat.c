@@ -141,6 +141,10 @@ int main(int argc, char **argv) {
     // Started again after no one read for a while: wait for a read before loading the library (about 20 MB).
     if (argc > 1 && strcmp(argv[1], "idle") == 0)
         while (!read_since_write()) sleep(1);
+    // Not before Jacket's GPU service has loaded the driver: NVIDIA's library, run as root, loads nvidia.ko itself when
+    // it is not loaded yet, without Jacket's options (jacket_window_node), and the card then fails to start
+    // ("DMA addr ... overflow", 2026-12-15).
+    while (access("/proc/driver/nvidia/gpus", F_OK) != 0) sleep(2);
     while (load() != 0 || HandleByIndex(0, &d) != 0) {
         unlink(OUT);   // no numbers: the pane falls back to nvidia-smi
         sleep(5);
