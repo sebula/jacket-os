@@ -495,8 +495,8 @@ SIZE_MAX_AGE = 600
 
 
 def size(path):
-    # Jacket asks for the list every few seconds; du over an app's folder (Steam's holds whole games) cost half a CPU
-    # without a break and took the kernel from a game. Measured at most every 10 minutes, at the lowest priority.
+    # Jacket asks for the list every few seconds; du over a large app's folder cost half a CPU without a break and
+    # took the kernel from the program using the card. Measured at most every 10 minutes, at the lowest priority.
     try:
         with open(SIZE_CACHE) as f:
             cache = json.load(f)

@@ -1,7 +1,7 @@
 // jacket-gpustat: the card's live numbers for Jacket's GPU pane, from NVIDIA's management library (libnvidia-ml),
 // kept open. The pane started nvidia-smi every few seconds: each start opens the driver anew, about a fifth of a
-// second of CPU, and the driver's own lock is taken while a game uses the card (2026-12-10, Black Myth: Wukong: 339
-// starts in 10 minutes). Here a query is a few calls on an open handle.
+// second of CPU, and the driver's own lock is taken while a program uses the card (2026-12-10: 339 starts in 10
+// minutes). Here a query is a few calls on an open handle.
 //
 // Writes /run/jacket-gpu/stats once a second while someone reads it (read in the last 10 s; otherwise it only looks
 // at the file's times once a second, and after 30 s it starts itself again without the library, which it loads
