@@ -26,4 +26,14 @@ if ! grep -qxF "$LINE" /etc/fstab || [ "$(grep -c " $SHARE " /etc/fstab)" != 1 ]
   systemctl daemon-reload 2>/dev/null || true
 fi
 mountpoint -q "$SHARE" || mount "$SHARE" || true
-echo "user $NAME ($(id -u "$NAME"):$(id -g "$NAME")), $SHARE: $(mountpoint "$SHARE")"
+# The Mac's other drives (external, network), when the Mac shares them (tag macvol, QEMU's reserve=Jacket): at
+# /Volumes, the same paths as on the Mac. /Volumes/Jacket stays this machine's own disk (jacket-handd binds / there,
+# the path the Mac has it at): QEMU shows an empty folder of that name, and it is bound again here when the drives'
+# mount came after jacket-handd's. Mounted here, not in fstab, so a machine started without them waits for nothing.
+if [ "${SHAREFS:-virtiofs}" != 9p ] && [ "$(findmnt -n -o FSTYPE /Volumes 2>/dev/null)" != virtiofs ]; then
+  mkdir -p /Volumes
+  if mount -t virtiofs macvol /Volumes 2>/dev/null; then
+    mountpoint -q /Volumes/Jacket || mount --bind / /Volumes/Jacket || true
+  fi
+fi
+echo "user $NAME ($(id -u "$NAME"):$(id -g "$NAME")), $SHARE: $(mountpoint "$SHARE"), /Volumes: $(findmnt -n -o FSTYPE /Volumes || echo not shared)"
